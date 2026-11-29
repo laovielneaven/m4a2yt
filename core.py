@@ -31,7 +31,7 @@ import tempfile
 import threading
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 DEFAULT_RES = "426x240"          # 240p, kecil
 DEFAULT_FPS = 10                 # video statis, fps kecil = file kecil

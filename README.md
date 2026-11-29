@@ -43,7 +43,7 @@ Repo ini sudah dikonfigurasi membangun **satu file `.exe` mandiri**
 
 1. Buka **Actions** di repo GitHub.
 2. Klik **"build-windows-exe"** di kiri → **"Run workflow"** → **"Run workflow"**.
-   (Atau dorong tag `v*`, misal `git tag v1.1.0 && git push --tags`.)
+   (Atau dorong tag `v*`, misal `git tag v1.2.0 && git push --tags`.)
 3. Tunggu job selesai (hijau).
 4. Buka run itu → scroll ke bawah → **Artifacts** → unduh
    `m4a2yt-windows` (file zip berisi `m4a2yt.exe`).
@@ -151,6 +151,6 @@ pyinstaller --onefile --windowed --name m4a2yt --collect-data customtkinter ^
 | Gejala | Penyebab & solusi |
 |--------|-------------------|
 | "ffmpeg tidak ditemukan" | Taruh `ffmpeg.exe` + `ffprobe.exe` di folder `bin/` sebelah aplikasi, atau tambahkan ke PATH. Unduh: <https://www.gyan.dev/ffmpeg/builds/> |
-| Jendela hitam/terminal muncul sekilas saat memproses | Sudah diperbaiki di v1.1.0: proses ffmpeg dijalankan tanpa jendela (`CREATE_NO_WINDOW` + `STARTUPINFO` tersembunyi). Kalau masih muncul, pastikan memakai build terbaru. |
-| Progress bar langsung 0% → 100% | Sudah diperbaiki di v1.1.0: ffmpeg dilapori tiap 0,15 detik sehingga bar bergerak halus. Rekaman sangat pendek (<1 detik) tetap bisa selesai dalam satu langkah. |
+| Jendela hitam/terminal muncul sekilas saat memproses | Sudah diperbaiki di v1.2.0: proses ffmpeg dijalankan tanpa jendela (`CREATE_NO_WINDOW` + `STARTUPINFO` tersembunyi). Kalau masih muncul, pastikan memakai build terbaru. |
+| Progress bar langsung 0% → 100% | Sudah diperbaiki di v1.2.0: ffmpeg dilapori tiap 0,15 detik sehingga bar bergerak halus. Rekaman sangat pendek (<1 detik) tetap bisa selesai dalam satu langkah. |
 | YouTube menolak hasil | Pastikan upload file `.mp4` (bukan `.m4a`). |
