@@ -27,12 +27,6 @@ jobs:
       - name: Install build deps
         run: pip install -r requirements-build.txt
 
-      - name: Smoke test GUI
-        shell: pwsh
-        run: |
-          python smoke_test.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Download ffmpeg (static build)
         shell: pwsh
         run: |
@@ -46,8 +40,16 @@ jobs:
                    Select-Object -First 1
           Copy-Item $bin.FullName -Destination .\ffmpeg.exe
           Copy-Item $probe.FullName -Destination .\ffprobe.exe
+          # Taruh juga di PATH supaya test bisa memakainya.
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $bin.FullName)
           Write-Host "ffmpeg: $($bin.FullName)"
           Write-Host "ffprobe: $($probe.FullName)"
+
+      - name: Unit + integration tests
+        shell: pwsh
+        run: |
+          python run_tests.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build EXE
         shell: pwsh
@@ -58,6 +60,21 @@ jobs:
             --add-binary "ffmpeg.exe;." `
             --add-binary "ffprobe.exe;." `
             m4a2yt_gui.py
+
+      - name: Smoke test EXE (harus bisa start tanpa crash)
+        shell: pwsh
+        run: |
+          # Jalankan .exe sebentar lalu hentikan; exit code 0 atau 1 (killed)
+          # diterima selama tidak crash dengan kode error Python.
+          $p = Start-Process -FilePath .\dist\m4a2yt.exe -PassThru
+          Start-Sleep -Seconds 6
+          if ($p.HasExited) {
+            Write-Host "EXE keluar sendiri dengan kode $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { exit 1 }
+          } else {
+            Stop-Process -Id $p.Id -Force
+            Write-Host "EXE berjalan normal."
+          }
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
