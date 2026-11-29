@@ -6,6 +6,7 @@ bin/
 build/
 dist/
 dist-onefile/
+portable/
 *.spec
 .testtmp/
 .pythonpath/
