@@ -106,6 +106,30 @@ def log_dir():
     return os.path.join(base, "m4a2yt", "logs")
 
 
+def work_area():
+    """
+    Ukuran area kerja layar dalam piksel fisik (sudah dikurangi taskbar).
+
+    Return (width, height), atau (0, 0) kalau tidak bisa dibaca.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            # SPI_GETWORKAREA = 0x0030
+            ok = ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0)
+            if ok:
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w > 0 and h > 0:
+                    return (w, h)
+        except Exception:
+            pass
+    return (0, 0)
+
+
 def write_crash_log(exc_type, exc_value, exc_tb):
     """
     Simpan jejak error ke file log. Return path log (atau None kalau gagal).
@@ -165,9 +189,11 @@ class M4a2YtApp(ctk.CTk):
         core.hide_own_console()
 
         self.title("m4a2yt — Audio & Video untuk YouTube")
-        self.geometry("900x920")
-        self.minsize(780, 760)
         self._set_icon()
+        # Ukuran awal dihitung dari area kerja layar supaya jendela TIDAK
+        # melewati batas bawah layar (CustomTkinter mengalikan ukuran dengan
+        # skala DPI, jadi angka mentah bisa jauh lebih besar dari kelihatannya).
+        self._apply_initial_geometry()
 
         self.files = []              # urutan = urutan gabung
         self.meta = {}               # path -> {"duration": float, "size": int}
@@ -199,8 +225,102 @@ class M4a2YtApp(ctk.CTk):
         # Poller selalu jalan: metadata durasi yang selesai di-probe di latar
         # belakang tetap ter-update walaupun belum ada proses konversi.
         self.after(80, self._poll)
+        # Kalau jendela diperkecil/diperbesar, log tidak boleh mendorong
+        # tombol aksi keluar layar.
+        self.bind("<Configure>", self._on_configure, add="+")
 
-    # ------------------------------------------------------------ ikon
+    # ------------------------------------------------------------ geometri
+    def _window_scale(self):
+        """
+        Faktor skala yang dipakai CustomTkinter untuk ukuran jendela.
+
+        Dengan skala DPI Windows 125%, geometry("900x920") benar-benar menjadi
+        1125x1150 piksel — inilah sebab jendela dulu melewati bawah layar.
+        """
+        try:
+            scale = ctk.ScalingTracker.get_window_scaling(self)
+            if scale and scale > 0:
+                return float(scale)
+        except Exception:
+            pass
+        # Saat __init__, ScalingTracker kadang belum mendaftarkan jendela dan
+        # mengembalikan 1.0. winfo_fpixels('1i') selalu tersedia dan akurat.
+        try:
+            scale = self.winfo_fpixels("1i") / 96.0
+            if scale and scale > 0:
+                return float(scale)
+        except Exception:
+            pass
+        return 1.0
+
+    def _apply_initial_geometry(self):
+        """Atur ukuran & posisi awal supaya pas di area kerja layar."""
+        scale = self._window_scale() or 1.0
+
+        # winfo_screenwidth/height mengembalikan piksel FISIK, sedangkan
+        # geometry() memakai satuan yang dikali skala DPI. Karena itu semua
+        # perhitungan di bawah dikonversi ke satuan Tk (dibagi skala).
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+
+        wa_w, wa_h = work_area()
+        # work_area() bisa mengembalikan piksel fisik ATAU nilai yang sudah
+        # diskalakan (tergantung proses sudah DPI-aware atau belum). Normalisasi
+        # dengan membandingkan lebarnya terhadap lebar layar dari Tk.
+        if wa_w and wa_h:
+            k = float(wa_w) / float(sw) if sw else 1.0
+            if k > 0:
+                wa_w, wa_h = int(wa_w / k), int(wa_h / k)
+        else:
+            wa_w, wa_h = sw, sh - int(48 * scale)
+
+        # Sisakan margin: 24 untuk tepi kiri/kanan, dan ruang ekstra di bawah
+        # untuk titlebar + border jendela (sekitar 40 piksel fisik) supaya
+        # tepi bawah jendela benar-benar masih di dalam area kerja.
+        margin_w = 24
+        margin_h = 56
+        avail_w = int(wa_w / scale) - margin_w
+        avail_h = int(wa_h / scale) - margin_h
+
+        w = max(620, min(900, avail_w))
+        h = max(500, min(820, avail_h))
+
+        self.minsize(min(700, w), min(480, h))
+
+        x = max(0, int((sw / scale - w) / 2))
+        y = max(0, int((wa_h / scale - h) / 2) - 6)
+        self.geometry("{}x{}+{}+{}".format(w, h, x, y))
+        self._initial_h = h
+
+    def _on_configure(self, event=None):
+        """
+        Jaga proporsi layout saat jendela diubah ukurannya.
+
+        Kalau tinggi jendela dipersempit, area log dipendekkan lebih dulu
+        supaya tombol aksi & progress tetap terlihat (tidak terpotong di
+        bawah layar).
+        """
+        if event is not None and event.widget is not self:
+            return
+        try:
+            scale = self._window_scale() or 1.0
+            avail_h = int(self.winfo_height() / scale)
+            # Semakin pendek jendela, semakin ringkas area log. Log baru
+            # disembunyikan kalau jendelanya benar-benar pendek, supaya
+            # tombol aksi & progress tidak pernah terdorong keluar layar.
+            if avail_h < 620:
+                self.txt.grid_remove()
+            else:
+                self.txt.grid()
+                if avail_h < 720:
+                    self.txt.configure(height=52)
+                elif avail_h < 820:
+                    self.txt.configure(height=76)
+                else:
+                    self.txt.configure(height=96)
+        except Exception:
+            pass
+
     def _set_icon(self):
         """Pasang ikon aplikasi (kalau file aset tersedia)."""
         path = core.asset_path("app.ico")
@@ -214,11 +334,11 @@ class M4a2YtApp(ctk.CTk):
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1, minsize=190)   # daftar file melar
+        self.grid_rowconfigure(3, weight=1, minsize=110)   # daftar file melar
 
         # --- Header -----------------------------------------------------
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 4))
+        header.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 2))
         header.grid_columnconfigure(0, weight=1)
 
         title_row = ctk.CTkFrame(header, fg_color="transparent")
@@ -250,25 +370,25 @@ class M4a2YtApp(ctk.CTk):
             self, values=list(MODES), variable=self.mode,
             command=self._on_mode, height=36,
             font=ctk.CTkFont(FONT, 12, "bold"))
-        self.seg.grid(row=1, column=0, sticky="ew", padx=24, pady=(10, 8))
+        self.seg.grid(row=1, column=0, sticky="ew", padx=18, pady=(6, 6))
 
         # --- Opsi gabung ------------------------------------------------
         self.frame_stitch = ctk.CTkFrame(self, corner_radius=12,
                                          fg_color=PANEL, border_width=1,
                                          border_color=BORDER)
-        self.frame_stitch.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 8))
+        self.frame_stitch.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 6))
         self.frame_stitch.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             self.frame_stitch, text="Nama hasil",
             font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
-        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(12, 4))
+        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(9, 2))
 
         self.ent_name = ctk.CTkEntry(
             self.frame_stitch, textvariable=self.stitch_name, height=32,
             placeholder_text="gabungan  (kosongkan untuk nama default)")
         self.ent_name.grid(row=0, column=1, columnspan=2, sticky="ew",
-                           padx=(0, 14), pady=(12, 4))
+                           padx=(0, 14), pady=(9, 2))
 
         self.chk_mp4 = ctk.CTkCheckBox(
             self.frame_stitch,
@@ -282,8 +402,8 @@ class M4a2YtApp(ctk.CTk):
         self.frame_extract = ctk.CTkFrame(self, corner_radius=12,
                                           fg_color=PANEL, border_width=1,
                                           border_color=BORDER)
-        self.frame_extract.grid(row=2, column=0, sticky="ew", padx=24,
-                                pady=(0, 8))
+        self.frame_extract.grid(row=2, column=0, sticky="ew", padx=18,
+                                pady=(0, 6))
         self.frame_extract.grid_columnconfigure(3, weight=1)
 
         ctk.CTkLabel(
@@ -308,38 +428,38 @@ class M4a2YtApp(ctk.CTk):
         self.frame_split = ctk.CTkFrame(self, corner_radius=12,
                                         fg_color=PANEL, border_width=1,
                                         border_color=BORDER)
-        self.frame_split.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 8))
+        self.frame_split.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 6))
         self.frame_split.grid_columnconfigure(4, weight=1)
 
         ctk.CTkLabel(
             self.frame_split, text="Cara potong",
             font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
-        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(12, 4))
+        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(9, 2))
 
         self.seg_split = ctk.CTkSegmentedButton(
             self.frame_split, values=[SPLIT_EVERY, SPLIT_PARTS],
             variable=self.split_mode, command=self._on_split_mode,
             width=220, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
-        self.seg_split.grid(row=0, column=1, sticky="w", pady=(12, 4))
+        self.seg_split.grid(row=0, column=1, sticky="w", pady=(9, 2))
 
         self.ent_split = ctk.CTkEntry(
             self.frame_split, textvariable=self.split_value, width=110,
             height=30, justify="center",
             placeholder_text="10m")
         self.ent_split.grid(row=0, column=2, sticky="w", padx=(8, 16),
-                            pady=(12, 4))
+                            pady=(9, 2))
         self.ent_split.bind("<KeyRelease>", lambda _e: self._update_split_preview())
 
         ctk.CTkLabel(
             self.frame_split, text="Format hasil",
             font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
-        ).grid(row=0, column=3, sticky="w", padx=(0, 10), pady=(12, 4))
+        ).grid(row=0, column=3, sticky="w", padx=(0, 10), pady=(9, 2))
 
         self.seg_fmt_split = ctk.CTkSegmentedButton(
             self.frame_split, values=["M4A", "MP4"],
             variable=self.fmt_split, command=lambda _v: self._refresh_options(),
             width=150, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
-        self.seg_fmt_split.grid(row=0, column=4, sticky="w", pady=(12, 4))
+        self.seg_fmt_split.grid(row=0, column=4, sticky="w", pady=(9, 2))
 
         self.lbl_split_preview = ctk.CTkLabel(
             self.frame_split, text="", font=ctk.CTkFont(FONT, 11),
@@ -350,7 +470,7 @@ class M4a2YtApp(ctk.CTk):
         # --- Daftar file ------------------------------------------------
         frame_files = ctk.CTkFrame(self, corner_radius=12, fg_color=PANEL,
                                    border_width=1, border_color=BORDER)
-        frame_files.grid(row=3, column=0, sticky="nsew", padx=24, pady=(0, 8))
+        frame_files.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 6))
         frame_files.grid_columnconfigure(0, weight=1)
         frame_files.grid_rowconfigure(2, weight=1)
 
@@ -382,7 +502,7 @@ class M4a2YtApp(ctk.CTk):
 
         self.scroll = ctk.CTkScrollableFrame(
             frame_files, corner_radius=8, fg_color=PANEL_DARK)
-        self.scroll.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self.scroll.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 10))
         self.scroll.grid_columnconfigure(0, weight=1)
 
         self.lbl_empty = None
@@ -390,12 +510,12 @@ class M4a2YtApp(ctk.CTk):
         # --- Opsi keluaran (lokasi + resolusi + latar) -------------------
         frame_out = ctk.CTkFrame(self, corner_radius=12, fg_color=PANEL,
                                  border_width=1, border_color=BORDER)
-        frame_out.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 8))
+        frame_out.grid(row=4, column=0, sticky="ew", padx=18, pady=(0, 6))
         frame_out.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             frame_out, text="Hasil", font=ctk.CTkFont(FONT, 14, "bold"),
-            anchor="w").grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+            anchor="w").grid(row=0, column=0, sticky="w", padx=14, pady=(9, 2))
 
         dest = ctk.CTkFrame(frame_out, fg_color="transparent")
         dest.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 2))
@@ -436,7 +556,7 @@ class M4a2YtApp(ctk.CTk):
         # Baris resolusi + latar: hanya relevan kalau hasilnya video.
         self.frame_extras = ctk.CTkFrame(frame_out, fg_color="transparent")
         self.frame_extras.grid(row=2, column=0, sticky="ew", padx=14,
-                               pady=(4, 12))
+                               pady=(2, 9))
         self.frame_extras.grid_columnconfigure(3, weight=1)
 
         ctk.CTkLabel(
@@ -475,7 +595,7 @@ class M4a2YtApp(ctk.CTk):
 
         # --- Aksi + progres --------------------------------------------
         action = ctk.CTkFrame(self, fg_color="transparent")
-        action.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 4))
+        action.grid(row=5, column=0, sticky="ew", padx=18, pady=(0, 4))
         action.grid_columnconfigure(0, weight=1)
 
         self.btn_go = ctk.CTkButton(
@@ -498,21 +618,21 @@ class M4a2YtApp(ctk.CTk):
 
         self.progress = ctk.CTkProgressBar(self, mode="determinate", height=8,
                                            corner_radius=4)
-        self.progress.grid(row=6, column=0, sticky="ew", padx=24, pady=(2, 4))
+        self.progress.grid(row=6, column=0, sticky="ew", padx=18, pady=(2, 4))
         self.progress.set(0)
 
         self.lbl_progress = ctk.CTkLabel(
             self, text="Siap.", font=ctk.CTkFont(FONT, 11), text_color=MUTED,
             anchor="w")
-        self.lbl_progress.grid(row=7, column=0, sticky="ew", padx=24,
+        self.lbl_progress.grid(row=7, column=0, sticky="ew", padx=18,
                                pady=(0, 6))
 
         # --- Log --------------------------------------------------------
-        self.txt = ctk.CTkTextbox(self, height=104, corner_radius=12,
+        self.txt = ctk.CTkTextbox(self, height=76, corner_radius=12,
                                   wrap="word", fg_color=PANEL_DARK,
                                   border_width=1, border_color=BORDER,
                                   font=ctk.CTkFont(FONT, 12))
-        self.txt.grid(row=8, column=0, sticky="ew", padx=24, pady=(0, 18))
+        self.txt.grid(row=8, column=0, sticky="ew", padx=18, pady=(0, 12))
         self.txt.tag_config("ok", foreground=ACCENT)
         self.txt.tag_config("err", foreground=DANGER)
         self.txt.tag_config("warn", foreground=WARN)
