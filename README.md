@@ -32,40 +32,83 @@ MP4 (layar hitam polos atau gambar pilihan) **tanpa menurunkan kualitas audio**
 | `m4a2yt.py` | CLI (ketik perintah di terminal) |
 | `core.py` | Semua logika konversi/ekstrak/gabung/potong |
 | `run_tests.py` | Jalankan semua test |
-| `smoke_test.py` | Uji cepat GUI (dipakai CI sebelum build .exe) |
-| `tests/` | Unit test core + fitur + integrasi GUI |
+| `smoke_test.py` | Uji cepat GUI (dipakai CI sebelum build) |
+| `tests/` | Unit test core, fitur, preferensi + integrasi GUI |
 | `assets/` | Ikon aplikasi |
 | `version_info.txt` | Metadata versi yang ditempel ke `.exe` |
-| `m4a2yt.spec` | Konfigurasi build PyInstaller |
+| `m4a2yt.spec` | Build **portable** (disarankan) |
+| `m4a2yt-onefile.spec` | Build satu file (alternatif) |
 | `docs/` | Screenshot untuk dokumentasi |
-| `.github/workflows/build.yml` | Build otomatis `.exe` via GitHub Actions |
+| `LICENSE` | Lisensi MIT |
+| `.github/workflows/build.yml` | Build otomatis via GitHub Actions |
 
-## Cara dapat .exe (paling gampang — tanpa install apa pun)
+## Cara pakai (portable — tanpa install)
 
-1. Buka **Releases** di repo GitHub → unduh `m4a2yt.exe` dari rilis terbaru.
-2. Klik 2× file itu. Tidak perlu install Python atau ffmpeg (semua sudah di dalam).
+Ini cara yang **disarankan**, model yang sama dengan *Rufus* atau
+*TeamViewer Portable*.
+
+1. Buka **Releases** di repo GitHub.
+2. Unduh **`m4a2yt-portable.zip`** dari rilis terbaru.
+3. Ekstrak ke folder mana saja — Desktop, flashdisk, folder proyek, semuanya bisa.
+4. Klik 2× **`m4a2yt.exe`** di dalamnya.
+
+Isi folder setelah diekstrak:
+
+```
+m4a2yt-portable\
+  m4a2yt.exe        <- klik 2x ini
+  _internal\        <- Python, tkinter, ffmpeg, ffprobe (jangan diubah)
+  README.md
+  LICENSE.txt
+  settings.json     <- dibuat otomatis saat aplikasi ditutup
+```
+
+**Kenapa portable, bukan installer:**
+
+- Tidak ada instalasi, tidak ada entri registry, tidak ada sisa di `AppData`.
+- Mau pindah komputer / flashdisk? Cukup salin foldernya — preferensi ikut.
+- Uninstall = hapus foldernya. Selesai.
+
+**Preferensi tersimpan otomatis.** Resolusi, folder hasil, format (M4A/MP4),
+cara potong, dan gambar latar diingat di `settings.json` **di folder aplikasi**,
+jadi ikut pindah bersama foldernya.
 
 > **Soal keamanan:** aplikasi ini **tidak meminta hak administrator** — tidak
-> ada prompt UAC saat dibuka, dan tidak ada jendela terminal hitam yang muncul.
-> Windows SmartScreen bisa menampilkan peringatan karena file belum
-> ditandatangani secara digital; klik **More info → Run anyway**.
->
-> Kalau ragu, seluruh kode sumbernya ada di repo ini dan `.exe`-nya dibangun
-> otomatis oleh GitHub Actions dari kode tersebut (lihat tab Actions).
+> ada prompt UAC, dan tidak ada jendela terminal hitam. Windows SmartScreen
+> bisa menampilkan peringatan karena file belum ditandatangani digital; klik
+> **More info → Run anyway**. Seluruh kode sumbernya ada di repo ini dan
+> `.exe`-nya dibangun otomatis oleh GitHub Actions dari kode tersebut.
+
+### Ada juga versi satu file
+
+Kalau butuh benar-benar satu file (misal dikirim lewat chat/email), unduh
+`m4a2yt.exe` dari rilis. Bedanya:
+
+| | `m4a2yt-portable.zip` | `m4a2yt.exe` (satu file) |
+|---|---|---|
+| Bentuk | folder | satu file ~88 MB |
+| Startup | cepat (tanpa ekstrak) | lebih lambat (ekstrak ~88 MB dulu) |
+| Sisa di `%TEMP%` | tidak ada | folder `_MEIxxxxx` tiap dijalankan |
+| Risiko di-flag antivirus | lebih rendah | lebih tinggi |
 
 ### Build sendiri dari source
 
 ```
 pip install -r requirements-build.txt
-pyinstaller --onefile --windowed --name m4a2yt ^
-  --icon assets/app.ico --version-file version_info.txt ^
-  --collect-data customtkinter --add-data "assets;assets" ^
-  --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." ^
-  m4a2yt_gui.py
+
+# portable (disarankan) -> dist/m4a2yt/
+pyinstaller --noconfirm --clean m4a2yt.spec
+
+# satu file -> dist-onefile/m4a2yt.exe
+pyinstaller --noconfirm --clean --distpath dist-onefile m4a2yt-onefile.spec
 ```
 
-`--windowed` **wajib**. Tanpa itu, `.exe` akan membuka jendela terminal hitam
-setiap kali dijalankan. Jangan tambahkan `--uac-admin` kecuali memang perlu.
+Butuh `ffmpeg.exe` dan `ffprobe.exe` di folder repo sebelum build (keduanya
+ikut dibundel ke dalam paket).
+
+Kedua spec memakai `console=False` (tanpa jendela terminal) dan `upx=False`
+(UPX juga pemicu false positive antivirus). Jangan tambahkan `--uac-admin`
+kecuali memang perlu akses sistem.
 
 ## Cara pakai (GUI)
 
@@ -187,8 +230,15 @@ ada tampilan/customtkinter.
 | Gejala | Penyebab & solusi |
 |--------|-------------------|
 | "ffmpeg tidak ditemukan" | Taruh `ffmpeg.exe` + `ffprobe.exe` di folder `bin/` sebelah aplikasi, atau tambahkan ke PATH. Unduh: <https://www.gyan.dev/ffmpeg/builds/> |
-| Muncul jendela terminal hitam sekilas | Pakai `.exe` dari Releases (dibangun dengan `--windowed`). Kalau menjalankan dari source, buka lewat `m4a2yt.pyw`, bukan `m4a2yt_gui.py`. |
-| Muncul prompt UAC | Seharusnya tidak. `.exe` resmi memakai manifest `asInvoker` (tanpa hak admin). Kalau muncul, pastikan mengunduh dari Releases repo ini. |
-| Progress bar langsung 0% → 100% | Hanya mungkin untuk rekaman sangat pendek (<1 detik) yang selesai dalam satu langkah. Selain itu bar bergerak halus. |
-| Aplikasi menutup sendiri | Detail error tersimpan di `%LOCALAPPDATA%\m4a2yt\logs\`. |
+| Muncul jendela terminal hitam sekilas | Pakai paket portable dari Releases (dibangun tanpa console). Kalau menjalankan dari source, buka lewat `m4a2yt.pyw`, bukan `m4a2yt_gui.py`. |
+| Muncul prompt UAC | Seharusnya tidak. Build resmi memakai manifest `asInvoker` (tanpa hak admin). Kalau muncul, pastikan mengunduh dari Releases repo ini. |
+| Startup terasa lambat | Kalau memakai versi satu file, itu normal (mengekstrak ~88 MB tiap buka). Pakai `m4a2yt-portable.zip` yang startup-nya jauh lebih cepat. |
+| Progress bar langsung 0% → 100% | Hanya mungkin untuk rekaman sangat pendek (<1 detik) yang selesai dalam satu langkah. |
+| Aplikasi menutup sendiri | Detail error tersimpan di `%LOCALAPPDATA%\m4a2yt\logs\` (atau di `logs\` sebelah aplikasi saat portable). |
+| Preferensi tidak tersimpan | Folder aplikasi hanya-baca (mis. flashdisk terkunci). Pindahkan ke folder yang bisa ditulis. |
 | YouTube menolak hasil | Pastikan upload file `.mp4` (bukan `.m4a`). |
+
+## Lisensi
+
+MIT — lihat [LICENSE](LICENSE). Aplikasi ini membundel FFmpeg yang berlisensi
+terpisah; lihat <https://ffmpeg.org/legal.html>.

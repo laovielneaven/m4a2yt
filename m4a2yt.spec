@@ -1,29 +1,33 @@
-# --- build m4a2yt.exe (satu file mandiri) -------------------------------
-#
-# Jalankan dari folder repo setelah ffmpeg.exe & ffprobe.exe ada di sini:
-#
-#   pip install -r requirements-build.txt
-#   pyinstaller --onefile --windowed --name m4a2yt ^
-#     --icon assets/app.ico ^
-#     --version-file version_info.txt ^
-#     --collect-data customtkinter ^
-#     --add-data "assets;assets" ^
-#     --add-binary "ffmpeg.exe;." ^
-#     --add-binary "ffprobe.exe;." ^
-#     m4a2yt_gui.py
-#
-# Catatan penting soal "jendela aneh":
-#   --windowed (alias --noconsole) WAJIB. Tanpa itu, .exe membuka jendela
-#   terminal hitam setiap kali dijalankan. Build resmi di CI memakai flag
-#   ini; lihat .github/workflows/build.yml.
-#
-# Catatan soal UAC:
-#   PyInstaller TIDAK menambahkan manifest "requireAdministrator", jadi
-#   aplikasi berjalan sebagai user biasa dan TIDAK memicu UAC. Jangan
-#   menambahkan --uac-admin kecuali memang perlu akses sistem.
-# -----------------------------------------------------------------------
-
 # -*- mode: python ; coding: utf-8 -*-
+# =======================================================================
+#  Build PORTABLE (disarankan) — model Rufus / TeamViewer Portable
+# =======================================================================
+#
+#  Hasilnya FOLDER, bukan satu file:
+#
+#      m4a2yt-portable\
+#        m4a2yt.exe          <- klik 2x
+#        _internal\          <- Python, tkinter, ffmpeg, ffprobe
+#
+#  Cara pakai: ekstrak zip ke mana saja (flashdisk, folder apa saja),
+#  lalu klik 2x m4a2yt.exe. Tidak ada instalasi, tidak ada registry,
+#  dan preferensi disimpan di settings.json di folder yang sama sehingga
+#  ikut pindah bersama foldernya.
+#
+#  Kenapa bukan --onefile:
+#    --onefile mengekstrak ~88 MB ke %TEMP%\_MEIxxxxx SETIAP kali dibuka.
+#    Akibatnya startup lambat, folder temp menumpuk, dan pola
+#    "self-extracting exe" adalah pemicu false positive antivirus paling
+#    umum. Mode onedir tidak mengekstrak apa pun saat dijalankan.
+#
+#  Catatan penting:
+#    - console=False (--windowed) WAJIB, kalau tidak muncul jendela terminal.
+#    - JANGAN pakai UPX: sudah dimatikan di bawah, karena UPX juga pemicu AV.
+#    - Tidak ada manifest requireAdministrator -> tidak memicu UAC.
+#
+#  Build:
+#    pyinstaller m4a2yt.spec
+# =======================================================================
 
 block_cipher = None
 
@@ -50,18 +54,14 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,          # <-- kunci mode onedir
     name='m4a2yt',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,
+    upx=False,                      # UPX dimatikan (pemicu antivirus)
+    console=False,                  # tanpa jendela terminal
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -69,4 +69,15 @@ exe = EXE(
     entitlements_file=None,
     icon='assets/app.ico',
     version='version_info.txt',
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='m4a2yt',                  # -> dist/m4a2yt/
 )

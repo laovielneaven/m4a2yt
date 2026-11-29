@@ -42,7 +42,7 @@ import tempfile
 import threading
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 DEFAULT_RES = "426x240"          # 240p, kecil
 DEFAULT_FPS = 10                 # video statis, fps kecil = file kecil
@@ -174,23 +174,118 @@ def hide_own_console():
 
 
 def _frozen_dir():
-    """Folder tempat binary ditaruh saat app dibundle PyInstaller (--onefile)."""
+    """Folder tempat binary ditaruh saat app dibundle PyInstaller."""
     if getattr(sys, "frozen", False):
+        # onefile -> folder _MEI sementara; onedir -> folder _internal
         return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
     return None
 
 
+def app_dir():
+    """
+    Folder aplikasi (tempat .exe / script berada).
+
+    Dipakai untuk menyimpan preferensi saat mode portable, supaya
+    settings.json ikut pindah bersama foldernya (flashdisk, dsb).
+    """
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def is_portable():
+    """
+    True kalau aplikasi dijalankan dalam mode portable.
+
+    Mode portable = build onedir (ada folder 'portable.marker' atau
+    settings.json bisa ditulis di sebelah .exe). Untuk build onefile,
+    folder _MEI dibuang tiap keluar, jadi preferensi disimpan di
+    %LOCALAPPDATA% agar tidak hilang.
+    """
+    if not getattr(sys, "frozen", False):
+        # Dari source: simpan di folder repo (memudahkan development).
+        return True
+    # onefile selalu mengekstrak ke folder _MEIxxxxx sementara
+    mei = getattr(sys, "_MEIPASS", "")
+    if mei and os.path.basename(mei).startswith("_MEI"):
+        return False
+    return True
+
+
+def settings_path():
+    """Lokasi file preferensi (settings.json)."""
+    if is_portable():
+        return os.path.join(app_dir(), "settings.json")
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "m4a2yt", "settings.json")
+
+
+def load_settings():
+    """
+    Baca preferensi tersimpan. Return dict (kosong kalau belum ada/rusak).
+
+    Nilai yang tidak dikenal diabaikan, jadi file lama tetap aman dipakai.
+    """
+    path = settings_path()
+    try:
+        import json
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_settings(data):
+    """
+    Simpan preferensi. Return None kalau sukses, pesan error kalau gagal.
+
+    Kegagalan menyimpan TIDAK boleh menggagalkan aplikasi — hanya diabaikan
+    (mis. flashdisk read-only).
+    """
+    path = settings_path()
+    try:
+        import json
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)          # atomik: file lama tidak setengah jadi
+        return None
+    except Exception as e:
+        return str(e)
+
+
 def find_ffmpeg():
-    """Cari ffmpeg, urut: (1) bundle frozen, (2) PATH, (3) bin/ sebelah script."""
+    """
+    Cari ffmpeg, urut:
+      1. folder bundle PyInstaller (_internal pada build portable)
+      2. folder yang sama dengan .exe (bisa ditimpa user)
+      3. PATH
+      4. bin/ sebelah script
+    """
     base = _frozen_dir()
     if base:
         for name in ("ffmpeg.exe", "ffmpeg"):
             p = os.path.join(base, name)
             if os.path.isfile(p):
                 return p
+
+    # Portable: user boleh menaruh ffmpeg.exe sendiri di sebelah m4a2yt.exe
+    for folder in filter(None, (app_dir(),)):
+        for name in ("ffmpeg.exe", "ffmpeg"):
+            p = os.path.join(folder, name)
+            if os.path.isfile(p):
+                return p
+
     p = shutil.which("ffmpeg")
     if p:
         return p
+
     here = os.path.dirname(os.path.abspath(__file__))
     for name in ("ffmpeg.exe", "ffmpeg"):
         cand = os.path.join(here, "bin", name)
@@ -520,6 +615,60 @@ def _tail(text, limit=400):
     return text[-limit:] if len(text) > limit else text
 
 
+# Error ffmpeg yang sering muncul -> penjelasan untuk pengguna awam.
+# Urut: yang paling spesifik lebih dulu.
+_FRIENDLY_ERRORS = (
+    # ffmpeg menulis "Output C:\...\a.mp4 same as Input #1 - exiting",
+    # jadi yang dicari bagian yang selalu ada, bukan kalimat utuhnya.
+    ("same as input",
+     "File hasil tidak boleh sama dengan file sumber. "
+     "Pilih folder hasil yang berbeda."),
+    ("no such file or directory",
+     "File atau folder tidak ditemukan. Pastikan filenya masih ada dan "
+     "folder tujuan bisa ditulis."),
+    ("permission denied",
+     "Akses file ditolak. Kemungkinan file sedang dibuka aplikasi lain "
+     "(atau folder tujuan hanya-baca)."),
+    ("invalid data found when processing input",
+     "File ini tidak bisa dibaca — kemungkinan rusak atau bukan file "
+     "audio/video yang didukung."),
+    ("does not contain any stream",
+     "File ini tidak punya audio yang bisa diambil."),
+    ("could not find codec parameters",
+     "Informasi audio di file ini tidak terbaca. Coba file lain."),
+    ("unknown encoder",
+     "Format hasil tidak didukung oleh ffmpeg yang terpasang."),
+    ("no space left",
+     "Ruang penyimpanan habis. Kosongkan sebagian lalu coba lagi."),
+    ("invalid argument",
+     "Parameter pemrosesan ditolak ffmpeg. Coba pengaturan lain "
+     "(resolusi/format)."),
+    ("error while opening encoder",
+     "Gagal menyiapkan encoder video. Coba resolusi lain."),
+    ("conversion failed",
+     "Proses konversi gagal di tengah jalan."),
+    ("invalid duration",
+     "Durasi file tidak valid sehingga tidak bisa dipotong."),
+)
+
+
+def friendly_error(err_text):
+    """
+    Terjemahkan pesan error ffmpeg jadi kalimat yang bisa dimengerti user.
+
+    Pesan asli tetap disertakan di baris kedua supaya masih bisa
+    didiagnosis. Return '' kalau tidak ada error.
+    """
+    raw = (err_text or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    for needle, human in _FRIENDLY_ERRORS:
+        if needle in low:
+            return "{}\n      detail: {}".format(human, _tail(raw, 220))
+    return _tail(raw)
+
+
 def _video_input_args(res, cover, fps=DEFAULT_FPS, duration=0.0):
     """
     Argumen input + filter video: layar hitam polos atau gambar cover.
@@ -653,7 +802,7 @@ def convert_one(src, ffmpeg, res=DEFAULT_RES, out_dir=None, cover=None,
     if rc == 0 and os.path.isfile(dst):
         size_mb = os.path.getsize(dst) / (1024 * 1024)
         return Result(True, dst, "{:.1f} MB".format(size_mb), note)
-    return Result(False, None, _tail(err_text) or "ffmpeg gagal", note)
+    return Result(False, None, friendly_error(err_text) or "ffmpeg gagal", note)
 
 
 def _remove_quietly(path):
@@ -853,7 +1002,7 @@ def stitch_audio(srcs, ffmpeg, out_dir=None, name=None, make_video=False,
         if rc == 0 and os.path.isfile(dst):
             size_mb = os.path.getsize(dst) / (1024 * 1024)
             return Result(True, dst, "{:.1f} MB".format(size_mb), audio_note)
-        return Result(False, None, _tail(err_text) or "ffmpeg gagal", audio_note)
+        return Result(False, None, friendly_error(err_text) or "ffmpeg gagal", audio_note)
     finally:
         if created_tmp:
             shutil.rmtree(workdir, ignore_errors=True)
@@ -919,7 +1068,7 @@ def extract_audio(src, ffmpeg, out_format="m4a", out_dir=None, name=None,
     if rc == 0 and os.path.isfile(dst):
         size_mb = os.path.getsize(dst) / (1024 * 1024)
         return Result(True, dst, "{:.1f} MB".format(size_mb), note)
-    return Result(False, None, _tail(err_text) or "ffmpeg gagal", note)
+    return Result(False, None, friendly_error(err_text) or "ffmpeg gagal", note)
 
 
 _TIME_TOKEN_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([hms])", re.IGNORECASE)
@@ -1122,7 +1271,7 @@ def split_audio(src, ffmpeg, every=None, parts=None, out_format="m4a",
             outputs.append(dst)
         else:
             errors.append("bagian {}: {}".format(
-                number, _tail(err_text) or "ffmpeg gagal"))
+                number, friendly_error(err_text) or "ffmpeg gagal"))
         done_len += length
 
     if progress_cb and not cancelled and not errors:

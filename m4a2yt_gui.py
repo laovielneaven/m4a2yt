@@ -221,6 +221,7 @@ class M4a2YtApp(ctk.CTk):
         self._build_ui()
         self._on_mode(MODE_CONVERT)
         self._check_ffmpeg()
+        self._load_prefs()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         # Poller selalu jalan: metadata durasi yang selesai di-probe di latar
         # belakang tetap ter-update walaupun belum ada proses konversi.
@@ -228,6 +229,76 @@ class M4a2YtApp(ctk.CTk):
         # Kalau jendela diperkecil/diperbesar, log tidak boleh mendorong
         # tombol aksi keluar layar.
         self.bind("<Configure>", self._on_configure, add="+")
+
+    # ------------------------------------------------------------ preferensi
+    def _load_prefs(self):
+        """
+        Terapkan preferensi terakhir (resolusi, folder hasil, format, dsb).
+
+        Lokasi settings.json: di folder aplikasi kalau mode portable
+        (supaya ikut pindah bersama flashdisk), atau di %LOCALAPPDATA%
+        untuk build satu-file.
+        """
+        data = core.load_settings()
+        if not data:
+            return
+        try:
+            if data.get("mode") in MODES:
+                self.mode.set(data["mode"])
+
+            res = data.get("res_label")
+            if res in core.RES_CHOICES:
+                self.res_label.set(res)
+
+            if data.get("out_choice") == "custom":
+                out_dir = data.get("out_dir") or ""
+                # Hanya pakai kalau foldernya masih ada (flashdisk bisa dicabut).
+                if out_dir and os.path.isdir(out_dir):
+                    self.out_choice.set("custom")
+                    self.out_dir.set(out_dir)
+            self._toggle_out()
+
+            if data.get("fmt_extract") in ("M4A", "MP4"):
+                self.fmt_extract.set(data["fmt_extract"])
+            if data.get("fmt_split") in ("M4A", "MP4"):
+                self.fmt_split.set(data["fmt_split"])
+            if data.get("split_mode") in (SPLIT_EVERY, SPLIT_PARTS):
+                self.split_mode.set(data["split_mode"])
+            if data.get("split_value"):
+                self.split_value.set(str(data["split_value"]))
+            if isinstance(data.get("stitch_mp4"), bool):
+                self.stitch_mp4.set(data["stitch_mp4"])
+
+            cover = data.get("cover_path") or ""
+            if cover and os.path.isfile(cover):
+                self.cover_path.set(cover)
+
+            self._refresh_options()
+        except Exception:
+            # Preferensi rusak tidak boleh menggagalkan aplikasi.
+            pass
+
+    def _collect_prefs(self):
+        """Kumpulkan preferensi yang perlu diingat antar sesi."""
+        return {
+            "mode": self.mode.get(),
+            "res_label": self.res_label.get(),
+            "out_choice": self.out_choice.get(),
+            "out_dir": self.out_dir.get(),
+            "fmt_extract": self.fmt_extract.get(),
+            "fmt_split": self.fmt_split.get(),
+            "split_mode": self.split_mode.get(),
+            "split_value": self.split_value.get(),
+            "stitch_mp4": bool(self.stitch_mp4.get()),
+            "cover_path": self.cover_path.get(),
+        }
+
+    def _save_prefs(self):
+        """Simpan preferensi; gagal menyimpan tidak boleh mengganggu."""
+        try:
+            core.save_settings(self._collect_prefs())
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ geometri
     def _window_scale(self):
@@ -1014,7 +1085,10 @@ class M4a2YtApp(ctk.CTk):
     def _check_ffmpeg(self):
         ffmpeg = core.find_ffmpeg()
         if ffmpeg:
-            self.lbl_status.configure(text="ffmpeg siap", text_color=ACCENT)
+            # Tampilkan mode portable supaya user tahu aplikasi tidak
+            # menulis apa pun ke sistem (tidak ada instalasi/registry).
+            label = "ffmpeg siap · portable" if core.is_portable() else "ffmpeg siap"
+            self.lbl_status.configure(text=label, text_color=ACCENT)
         else:
             self.lbl_status.configure(text="ffmpeg tidak ditemukan",
                                       text_color=DANGER)
@@ -1361,6 +1435,7 @@ class M4a2YtApp(ctk.CTk):
                     "Proses masih berjalan. Batalkan dan keluar?"):
                 return
             self._cancel.set()
+        self._save_prefs()
         self._closing = True
         self.destroy()
 

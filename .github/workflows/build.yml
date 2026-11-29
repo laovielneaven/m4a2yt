@@ -1,10 +1,18 @@
 name: build-windows-exe
 
-# Build EXE Windows secara otomatis. Hasil .exe = satu file mandiri
-# (Python + tkinter + ffmpeg + ffprobe semua di dalam). Tinggal download & klik.
+# Membangun dua bentuk distribusi dari kode yang sama:
+#
+#   1. m4a2yt-portable.zip   <- DISARANKAN (model Rufus/TeamViewer Portable)
+#      Ekstrak ke mana saja, klik m4a2yt.exe. Tanpa instalasi, tanpa
+#      registry, dan preferensi ikut tersimpan di folder itu.
+#      Tidak mengekstrak apa pun saat dijalankan -> startup cepat dan
+#      jauh lebih jarang memicu peringatan antivirus.
+#
+#   2. m4a2yt.exe (single-file) <- praktis untuk dikirim lewat chat/email.
+#      Setiap dibuka mengekstrak ~88 MB ke %TEMP%\_MEIxxxxx, jadi startup
+#      lebih lambat dan lebih sering di-flag antivirus.
 #
 # Dipicu: manual (workflow_dispatch) atau saat push tag "v*".
-# Hasil bisa diunduh dari tab Actions -> pilih run -> Artifacts.
 
 on:
   workflow_dispatch:
@@ -40,7 +48,6 @@ jobs:
                    Select-Object -First 1
           Copy-Item $bin.FullName -Destination .\ffmpeg.exe
           Copy-Item $probe.FullName -Destination .\ffprobe.exe
-          # Taruh juga di PATH supaya test bisa memakainya.
           Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $bin.FullName)
           Write-Host "ffmpeg: $($bin.FullName)"
           Write-Host "ffprobe: $($probe.FullName)"
@@ -51,61 +58,85 @@ jobs:
           python run_tests.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build EXE
+      - name: Build PORTABLE (onedir)
         shell: pwsh
         run: |
-          # --windowed WAJIB: tanpa itu .exe membuka jendela terminal hitam.
-          # Tidak memakai --uac-admin: aplikasi berjalan sebagai user biasa,
-          # jadi tidak memicu prompt UAC saat dibuka.
-          pyinstaller --onefile --windowed `
-            --name m4a2yt `
-            --icon assets/app.ico `
-            --version-file version_info.txt `
-            --collect-data customtkinter `
-            --add-data "assets;assets" `
-            --add-binary "ffmpeg.exe;." `
-            --add-binary "ffprobe.exe;." `
-            m4a2yt_gui.py
+          # console=False + upx=False di dalam spec.
+          pyinstaller --noconfirm --clean m4a2yt.spec
+          if (-not (Test-Path .\dist\m4a2yt\m4a2yt.exe)) {
+            throw "Build portable gagal: dist\m4a2yt\m4a2yt.exe tidak ada"
+          }
+          # Bawa panduan singkat + lisensi ke dalam paket portable.
+          Copy-Item README.md .\dist\m4a2yt\README.md
+          Copy-Item LICENSE   .\dist\m4a2yt\LICENSE.txt
+          Get-ChildItem .\dist\m4a2yt | Select-Object Name, Length
+
+      - name: Build SINGLE-FILE
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --distpath dist-onefile `
+            m4a2yt-onefile.spec
+          if (-not (Test-Path .\dist-onefile\m4a2yt.exe)) {
+            throw "Build single-file gagal"
+          }
 
       - name: Verify EXE metadata (no UAC, version info present)
         shell: pwsh
         run: |
-          $exe = ".\dist\m4a2yt.exe"
-          if (-not (Test-Path $exe)) { throw "EXE tidak ada: $exe" }
-          $bytes = [IO.File]::ReadAllBytes($exe)
-          $text = [Text.Encoding]::UTF8.GetString($bytes)
-          if ($text -match "requireAdministrator") {
-            throw "EXE meminta hak admin (UAC) — periksa manifest/--uac-admin"
+          foreach ($exe in @(".\dist\m4a2yt\m4a2yt.exe",
+                             ".\dist-onefile\m4a2yt.exe")) {
+            if (-not (Test-Path $exe)) { throw "EXE tidak ada: $exe" }
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            if ($text -match "requireAdministrator") {
+              throw "$exe meminta hak admin (UAC)"
+            }
+            if ($text -notmatch "asInvoker") {
+              throw "$exe tidak memakai manifest asInvoker"
+            }
+            $info = (Get-Item $exe).VersionInfo
+            if (-not $info.ProductName) {
+              throw "$exe tidak punya version info"
+            }
+            Write-Host "$exe -> $($info.ProductName) $($info.FileVersion) OK"
           }
-          if ($text -notmatch "asInvoker") {
-            throw "Manifest EXE tidak berisi asInvoker"
-          }
-          $info = (Get-Item $exe).VersionInfo
-          Write-Host "ProductName : $($info.ProductName)"
-          Write-Host "FileVersion : $($info.FileVersion)"
-          if (-not $info.ProductName) {
-            throw "Version info kosong — --version-file gagal diterapkan"
-          }
-          Write-Host "Metadata EXE OK (tanpa UAC)."
 
-      - name: Smoke test EXE (harus bisa start tanpa crash)
+      - name: Smoke test PORTABLE
         shell: pwsh
         run: |
-          # Jalankan .exe sebentar lalu hentikan; exit code 0 atau 1 (killed)
-          # diterima selama tidak crash dengan kode error Python.
-          $p = Start-Process -FilePath .\dist\m4a2yt.exe -PassThru
+          # Jalankan dari folder hasil; pastikan tidak crash dan TIDAK
+          # membuat folder _MEI baru di %TEMP% (bukti mode onedir).
+          $before = @(Get-ChildItem $env:TEMP -Directory -Filter "_MEI*" -EA SilentlyContinue).Count
+          $p = Start-Process -FilePath .\dist\m4a2yt\m4a2yt.exe -PassThru
           Start-Sleep -Seconds 8
-          if ($p.HasExited) {
-            Write-Host "EXE keluar sendiri dengan kode $($p.ExitCode)"
-            if ($p.ExitCode -ne 0) { exit 1 }
-          } else {
-            Stop-Process -Id $p.Id -Force
-            Write-Host "EXE berjalan normal (tidak crash)."
+          if ($p.HasExited -and $p.ExitCode -ne 0) {
+            throw "EXE portable crash (exit $($p.ExitCode))"
+          }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          Start-Sleep -Seconds 2
+          $after = @(Get-ChildItem $env:TEMP -Directory -Filter "_MEI*" -EA SilentlyContinue).Count
+          Write-Host "_MEI sebelum=$before sesudah=$after"
+          if ($after -gt $before) {
+            throw "Mode portable masih mengekstrak _MEI (harusnya onedir)"
           }
 
-      - name: Upload EXE artifact
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $name = "m4a2yt-portable.zip"
+          Compress-Archive -Path .\dist\m4a2yt\* -DestinationPath $name -Force
+          Get-Item $name | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload portable zip
         uses: actions/upload-artifact@v4
         with:
-          name: m4a2yt-windows
-          path: dist/m4a2yt.exe
+          name: m4a2yt-portable
+          path: m4a2yt-portable.zip
+          if-no-files-found: error
+
+      - name: Upload single-file exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: m4a2yt-singlefile
+          path: dist-onefile/m4a2yt.exe
           if-no-files-found: error

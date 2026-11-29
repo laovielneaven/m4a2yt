@@ -358,6 +358,78 @@ class TestGuiSplit(unittest.TestCase):
         self.assertIn("3 bagian", text)
 
 
+class TestGuiPreferences(unittest.TestCase):
+    """Preferensi harus bertahan antar sesi (resolusi, format, folder, dsb)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.gui = _import_gui()
+
+    def setUp(self):
+        self.tmp = make_tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # Arahkan settings.json ke folder uji supaya tidak mengotori repo.
+        self.path = os.path.join(self.tmp, "settings.json")
+        self._orig = core.settings_path
+        core.settings_path = lambda: self.path
+        self.addCleanup(setattr, core, "settings_path", self._orig)
+
+    def test_prefs_are_saved_on_close(self):
+        app = _make_app(self.gui)
+        app.mode.set(self.gui.MODE_SPLIT)
+        app.res_label.set("360p")
+        app.fmt_split.set("MP4")
+        app.split_mode.set(self.gui.SPLIT_PARTS)
+        app.split_value.set("4")
+        app.out_choice.set("custom")
+        app.out_dir.set(self.tmp)
+        app._toggle_out()
+
+        app._on_close()
+        self.assertTrue(os.path.isfile(self.path), "settings.json tidak dibuat")
+
+        data = core.load_settings()
+        self.assertEqual(data["mode"], self.gui.MODE_SPLIT)
+        self.assertEqual(data["res_label"], "360p")
+        self.assertEqual(data["fmt_split"], "MP4")
+        self.assertEqual(data["split_mode"], self.gui.SPLIT_PARTS)
+        self.assertEqual(data["split_value"], "4")
+        self.assertEqual(data["out_dir"], self.tmp)
+
+    def test_prefs_are_restored_on_next_launch(self):
+        core.save_settings({
+            "mode": self.gui.MODE_EXTRACT,
+            "res_label": "480p",
+            "fmt_extract": "MP4",
+            "out_choice": "custom",
+            "out_dir": self.tmp,
+        })
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+
+        self.assertEqual(app.mode.get(), self.gui.MODE_EXTRACT)
+        self.assertEqual(app.res_label.get(), "480p")
+        self.assertEqual(app.fmt_extract.get(), "MP4")
+        self.assertEqual(app.out_choice.get(), "custom")
+        self.assertEqual(app.out_dir.get(), self.tmp)
+        self.assertEqual(app.ent_out.cget("state"), "normal")
+
+    def test_missing_output_folder_is_not_restored(self):
+        gone = os.path.join(self.tmp, "sudah-dihapus")
+        core.save_settings({"out_choice": "custom", "out_dir": gone})
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        # Flashdisk dicabut / folder dihapus -> jangan dipakai.
+        self.assertEqual(app.out_choice.get(), "same")
+
+    def test_corrupt_settings_do_not_crash(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{bukan json")
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self.assertEqual(app.mode.get(), self.gui.MODE_CONVERT)
+
+
 class TestGuiCancel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

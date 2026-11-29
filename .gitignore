@@ -5,6 +5,7 @@ output/
 bin/
 build/
 dist/
+dist-onefile/
 *.spec
 .testtmp/
 .pythonpath/
@@ -12,7 +13,13 @@ dist/
 # artefak lokal (dependensi uji / file sementara)
 .pkgs/
 .tmp/
+*.zip
+
+# preferensi lokal (dibuat saat aplikasi ditutup)
+settings.json
+settings.json.tmp
 
 # jangan abaikan file spec & aset milik repo
 !m4a2yt.spec
+!m4a2yt-onefile.spec
 !assets/
