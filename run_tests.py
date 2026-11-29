@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Jalankan semua test: unit test core + test integrasi GUI + smoke test GUI.
+Jalankan semua test: unit core, fitur ekstrak/potong, integrasi GUI, dan
+smoke test GUI.
 
 Pakai:
     python run_tests.py
@@ -23,7 +24,7 @@ def main():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
 
-    for modname in ("test_core", "test_gui"):
+    for modname in ("test_core", "test_features", "test_gui"):
         try:
             mod = __import__(modname)
         except Exception as e:                    # noqa: BLE001

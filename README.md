@@ -1,117 +1,160 @@
 # m4a2yt
 
-Ubah rekaman **.m4a** (Windows Voice Recorder) jadi **.mp4** yang bisa di-upload
-ke YouTube.
+Alat audio & video untuk YouTube. Empat mode dalam satu aplikasi:
 
-YouTube menolak file audio-only. Tool ini membungkus audio jadi video MP4
-(layar hitam polos, resolusi kecil) **tanpa menurunkan kualitas audio**
+| Mode | Fungsi |
+|------|--------|
+| **Konversi** | Rekaman audio → video MP4 siap upload YouTube |
+| **Gabung Audio** | Beberapa rekaman disambung jadi SATU file |
+| **Ekstrak Audio** | Ambil audio dari file video → `.m4a` atau `.mp4` |
+| **Potong Audio** | Bagi satu file jadi beberapa bagian → `.m4a` atau `.mp4` |
+
+YouTube menolak file audio-only, jadi mode Konversi membungkus audio jadi video
+MP4 (layar hitam polos atau gambar pilihan) **tanpa menurunkan kualitas audio**
 (audio di-copy asli, bukan di-re-encode).
 
-Ada juga fitur **gabung (stitch)**: beberapa rekaman disambung jadi SATU file,
-urut sesuai yang diatur — berguna kalau rekaman rapat terpotong jadi beberapa
-bagian dan mau diunggah sebagai satu video.
+## Tampilan
+
+| Konversi | Ekstrak Audio |
+|---|---|
+| ![Konversi](docs/screenshot-konversi.png) | ![Ekstrak](docs/screenshot-ekstrak.png) |
+
+| Potong Audio | Sedang memproses |
+|---|---|
+| ![Potong](docs/screenshot-potong.png) | ![Proses](docs/screenshot-proses.png) |
 
 ## Isi folder
 
 | File | Fungsi |
 |------|--------|
 | `m4a2yt_gui.py` | GUI (klik-klik, untuk orang awam) |
-| `m4a2yt.py`     | CLI (ketik perintah di terminal) |
-| `core.py`       | Logika konversi + gabung (dipakai berdua) |
-| `run_tests.py`  | Jalankan semua test (unit + integrasi GUI) |
+| `m4a2yt.pyw` | Launcher GUI tanpa jendela terminal (klik 2×) |
+| `m4a2yt.py` | CLI (ketik perintah di terminal) |
+| `core.py` | Semua logika konversi/ekstrak/gabung/potong |
+| `run_tests.py` | Jalankan semua test |
 | `smoke_test.py` | Uji cepat GUI (dipakai CI sebelum build .exe) |
-| `tests/`        | Unit test `core.py` + test integrasi GUI |
-| `docs/`         | Screenshot untuk dokumentasi |
-| `requirements-build.txt` | dependensi untuk build .exe |
-| `.github/workflows/build.yml` | build otomatis .exe via GitHub Actions |
-
-## Tampilan
-
-| Mode Konversi | Sedang memproses |
-|---|---|
-| ![Konversi](docs/screenshot-konversi.png) | ![Proses](docs/screenshot-proses.png) |
-
-| Mode Gabung Audio | Selesai |
-|---|---|
-| ![Gabung](docs/screenshot-gabung.png) | ![Selesai](docs/screenshot-selesai.png) |
-
+| `tests/` | Unit test core + fitur + integrasi GUI |
+| `assets/` | Ikon aplikasi |
+| `version_info.txt` | Metadata versi yang ditempel ke `.exe` |
+| `m4a2yt.spec` | Konfigurasi build PyInstaller |
+| `docs/` | Screenshot untuk dokumentasi |
+| `.github/workflows/build.yml` | Build otomatis `.exe` via GitHub Actions |
 
 ## Cara dapat .exe (paling gampang — tanpa install apa pun)
 
-Repo ini sudah dikonfigurasi membangun **satu file `.exe` mandiri**
-(Python + GUI + ffmpeg + ffprobe semua di dalam, tidak perlu install apa pun).
+1. Buka **Releases** di repo GitHub → unduh `m4a2yt.exe` dari rilis terbaru.
+2. Klik 2× file itu. Tidak perlu install Python atau ffmpeg (semua sudah di dalam).
 
-1. Buka **Actions** di repo GitHub.
-2. Klik **"build-windows-exe"** di kiri → **"Run workflow"** → **"Run workflow"**.
-   (Atau dorong tag `v*`, misal `git tag v1.2.0 && git push --tags`.)
-3. Tunggu job selesai (hijau).
-4. Buka run itu → scroll ke bawah → **Artifacts** → unduh
-   `m4a2yt-windows` (file zip berisi `m4a2yt.exe`).
-5. Ekstrak zip → klik 2× `m4a2yt.exe`.
+> **Soal keamanan:** aplikasi ini **tidak meminta hak administrator** — tidak
+> ada prompt UAC saat dibuka, dan tidak ada jendela terminal hitam yang muncul.
+> Windows SmartScreen bisa menampilkan peringatan karena file belum
+> ditandatangani secara digital; klik **More info → Run anyway**.
+>
+> Kalau ragu, seluruh kode sumbernya ada di repo ini dan `.exe`-nya dibangun
+> otomatis oleh GitHub Actions dari kode tersebut (lihat tab Actions).
 
-> Windows SmartScreen mungkin muncul saat pertama kali (karena belum
-> ditandatangani). Klik **"More info" → "Run anyway"**.
+### Build sendiri dari source
+
+```
+pip install -r requirements-build.txt
+pyinstaller --onefile --windowed --name m4a2yt ^
+  --icon assets/app.ico --version-file version_info.txt ^
+  --collect-data customtkinter --add-data "assets;assets" ^
+  --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." ^
+  m4a2yt_gui.py
+```
+
+`--windowed` **wajib**. Tanpa itu, `.exe` akan membuka jendela terminal hitam
+setiap kali dijalankan. Jangan tambahkan `--uac-admin` kecuali memang perlu.
 
 ## Cara pakai (GUI)
 
-Pilih mode di tombol paling atas: **Konversi** atau **Gabung Audio**.
+Pilih mode di tombol paling atas. Tombol aksi di bawah ikut berubah sesuai mode.
 
-### Mode Konversi (biasa)
+### Konversi
 
 1. Klik **"+ Tambah File"** → pilih satu/lebih file audio.
-   (`.m4a` `.mp3` `.wav` `.aac` `.flac` `.ogg` `.opus` `.wma` `.aiff` didukung.)
-2. Pilih lokasi simpan:
-   - **Folder yang sama dengan file input** (default), atau
-   - **Folder lain** (folder dibuat otomatis kalau belum ada).
-3. Opsional: ganti **Resolusi** (240p/360p/480p/720p) atau pilih **Latar**
-   berupa gambar (default: hitam polos).
-4. Klik **Convert**. Hasil `.mp4` muncul di folder tujuan, siap upload YouTube.
+2. Pilih lokasi simpan (folder yang sama, atau folder lain — dibuat otomatis).
+3. Opsional: ganti **Resolusi** (240p/360p/480p/720p) atau **Latar** gambar.
+4. Klik **Convert**.
+
+### Gabung Audio
+
+1. Pindah ke tab **Gabung Audio**.
+2. Tambah file (minimal 2). Urutan di daftar = urutan hasil gabungan
+   (geser dengan **▲ / ▼**).
+3. Isi **Nama hasil** (opsional; default `gabungan`).
+4. Centang **"Langsung jadikan MP4"** kalau mau hasilnya siap upload
+   (kalau tidak, hasilnya file audio gabungan saja).
+5. Klik **Gabung Jadi Satu**.
+
+### Ekstrak Audio
+
+1. Pindah ke tab **Ekstrak Audio**.
+2. Tambah file video (mp4, mkv, mov, avi, webm, flv, wmv, ts, …).
+   File audio juga bisa, kalau cuma mau ganti format.
+3. Pilih **Format hasil**:
+   - **M4A** → audio saja. Kalau audio sumbernya AAC, di-copy (kualitas 100%,
+     hampir instan).
+   - **MP4** → video siap YouTube (video latar + audio tadi). Opsi
+     resolusi/latar ikut muncul.
+4. Klik **Ekstrak Sekarang**.
+
+### Potong Audio
+
+1. Pindah ke tab **Potong Audio**.
+2. Tambah file yang mau dipotong (audio atau video).
+3. Pilih **Cara potong**:
+   - **Tiap durasi** → potong berkala. Contoh: `5m` (tiap 5 menit),
+     `90s`, `1:30`, `1h30m`.
+   - **Jumlah bagian** → bagi rata. Contoh: `3` → tiga bagian sama panjang.
+4. Pilih **Format hasil** (M4A atau MP4).
+5. Lihat keterangan di bawahnya: jumlah bagian dan panjang tiap bagian.
+6. Klik **Potong Sekarang**.
+
+Hasil potong dinamai `<nama> - bagian 01.m4a`, `02`, `03`, … dan **tidak
+menimpa** file yang sudah ada.
 
 Selama proses berjalan: progress bar bergerak + persentase, nama file yang
 sedang diproses tampil di bawah bar, dan tombol **Batal** aktif.
 
-### Mode Gabung Audio (stitch)
-
-1. Pindah ke tab **Gabung Audio**.
-2. Tambah file (minimal 2). Urutan di daftar = urutan hasil gabungan.
-   Geser dengan tombol **▲ / ▼** kalau urutannya salah.
-3. Isi **Nama hasil** (opsional; kalau kosong otomatis `gabungan`).
-4. Centang **"Langsung jadikan MP4"** kalau mau hasilnya langsung siap upload
-   (kalau tidak dicentang, hasilnya file audio gabungan saja).
-5. Klik **Gabung Jadi Satu**.
-
-Hasil gabungan **tidak menimpa** file lama: kalau nama sudah ada, otomatis
-jadi `gabungan (2).m4a`.
-
-Tombol **Buka** di samping folder tujuan membuka hasil di File Explorer
-setelah proses selesai.
-
-## Cara pakai (CLI, dari source)
+## Cara pakai (CLI)
 
 Syarat: Python 3 + ffmpeg (taruh `ffmpeg.exe` di folder `bin/` sebelah script,
 atau tambahkan ke PATH).
 
 ```
+# Konversi
 python m4a2yt.py "rekaman.m4a"
 python m4a2yt.py "folder-rekaman"
 python m4a2yt.py --res 640x360 --cover gambar.jpg "rekaman.m4a"
-```
 
-Gabung beberapa rekaman jadi satu:
-
-```
+# Gabung
 python m4a2yt.py --stitch bagian1.m4a bagian2.m4a bagian3.m4a
 python m4a2yt.py --stitch --mp4 --name "rapat-lengkap" a.m4a b.m4a
-python m4a2yt.py --stitch --out D:\hasil folder-rekaman
+
+# Ekstrak audio dari video
+python m4a2yt.py --extract video.mp4                 # hasil .m4a
+python m4a2yt.py --extract --to mp4 video.mp4        # hasil .mp4
+
+# Potong
+python m4a2yt.py --split rekaman.m4a --parts 3       # 3 bagian
+python m4a2yt.py --split rekaman.m4a --every 10m     # tiap 10 menit
+python m4a2yt.py --split rekaman.m4a --every 10m --to mp4
 ```
 
 | Opsi | Arti |
 |------|------|
 | `--stitch` | gabung semua file jadi satu (urutan = urutan argumen) |
-| `--name NAMA` | nama file hasil gabungan (tanpa ekstensi) |
-| `--mp4` | hasil gabungan langsung MP4 (default: audio saja) |
-| `--res 640x360` | ganti resolusi video (default 426x240) |
-| `--cover gambar.jpg` | pakai gambar sebagai latar video |
+| `--extract` | ambil audio dari file video/audio |
+| `--split` | potong tiap file jadi beberapa bagian |
+| `--to {m4a,mp4}` | format hasil untuk `--extract` / `--split` (default `m4a`) |
+| `--every WAKTU` | potong tiap WAKTU (`10m`, `90s`, `1:30`, `1h30m`) |
+| `--parts N` | potong jadi N bagian sama panjang |
+| `--name NAMA` | nama dasar hasil gabungan/ekstrak/potong |
+| `--mp4` | (khusus `--stitch`) hasil gabungan langsung MP4 |
+| `--res 640x360` | resolusi video (default 426x240) |
+| `--cover gambar.jpg` | gambar latar video (default hitam polos) |
 | `--out FOLDER` | folder output (dibuat otomatis kalau belum ada) |
 | `--version` | tampilkan versi |
 
@@ -120,37 +163,32 @@ di script.
 
 ## Hasil
 
-- Format MP4, codec H.264 (video) + AAC (audio) — kombinasi yang diterima YouTube.
-- Audio **di-copy asli** (bukan re-encode) → suara tetap 100% asli.
+- Format MP4: H.264 (video) + AAC (audio) — kombinasi yang diterima YouTube.
+- Audio **di-copy asli** kalau sumbernya AAC (tidak ada penurunan kualitas).
 - Panjang video **sama dengan panjang audio** (tidak ada ekor hitam panjang).
-- Resolusi kecil (default 240p) → ukuran file kecil, upload cepat.
-- Gabung audio: kalau semua file AAC dengan sample rate & channel sama,
-  penyambungan **tanpa re-encode** (kualitas asli utuh, cepat). Kalau beda
-  parameter, otomatis di-re-encode AAC 192k supaya tidak gagal.
+- Ekstrak ke M4A dari video AAC: kualitas 100% asli dan prosesnya sangat cepat.
+- Gabung: kalau semua file AAC dengan sample rate & channel sama, penyambungan
+  **tanpa re-encode**. Kalau beda parameter, otomatis di-re-encode AAC 192k.
+- Potong: tiap bagian dipotong presisi (bukan sekadar dipotong di keyframe).
 
 ## Test
 
 ```
-python run_tests.py          # unit test core + integrasi GUI + smoke test
+python run_tests.py
 ```
 
-Test membuat file audio contohnya sendiri lewat ffmpeg, jadi butuh
-**ffmpeg + ffprobe** di PATH. Test GUI otomatis di-skip kalau tidak ada
-tampilan/customtkinter.
-
-## Build .exe sendiri (opsional)
-
-```
-pip install -r requirements-build.txt
-pyinstaller --onefile --windowed --name m4a2yt --collect-data customtkinter ^
-  --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." m4a2yt_gui.py
-```
+Menjalankan unit test `core.py`, test fitur ekstrak/potong, test integrasi GUI,
+dan smoke test. Test membuat file audio/video contohnya sendiri lewat ffmpeg,
+jadi butuh **ffmpeg + ffprobe** di PATH. Test GUI otomatis di-skip kalau tidak
+ada tampilan/customtkinter.
 
 ## Kalau ada masalah
 
 | Gejala | Penyebab & solusi |
 |--------|-------------------|
 | "ffmpeg tidak ditemukan" | Taruh `ffmpeg.exe` + `ffprobe.exe` di folder `bin/` sebelah aplikasi, atau tambahkan ke PATH. Unduh: <https://www.gyan.dev/ffmpeg/builds/> |
-| Jendela hitam/terminal muncul sekilas saat memproses | Sudah diperbaiki di v1.2.0: proses ffmpeg dijalankan tanpa jendela (`CREATE_NO_WINDOW` + `STARTUPINFO` tersembunyi). Kalau masih muncul, pastikan memakai build terbaru. |
-| Progress bar langsung 0% → 100% | Sudah diperbaiki di v1.2.0: ffmpeg dilapori tiap 0,15 detik sehingga bar bergerak halus. Rekaman sangat pendek (<1 detik) tetap bisa selesai dalam satu langkah. |
+| Muncul jendela terminal hitam sekilas | Pakai `.exe` dari Releases (dibangun dengan `--windowed`). Kalau menjalankan dari source, buka lewat `m4a2yt.pyw`, bukan `m4a2yt_gui.py`. |
+| Muncul prompt UAC | Seharusnya tidak. `.exe` resmi memakai manifest `asInvoker` (tanpa hak admin). Kalau muncul, pastikan mengunduh dari Releases repo ini. |
+| Progress bar langsung 0% → 100% | Hanya mungkin untuk rekaman sangat pendek (<1 detik) yang selesai dalam satu langkah. Selain itu bar bergerak halus. |
+| Aplikasi menutup sendiri | Detail error tersimpan di `%LOCALAPPDATA%\m4a2yt\logs\`. |
 | YouTube menolak hasil | Pastikan upload file `.mp4` (bukan `.m4a`). |

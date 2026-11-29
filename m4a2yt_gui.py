@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-m4a2yt GUI (CustomTkinter dark mode) — bungkus rekaman audio jadi MP4 YouTube.
+m4a2yt GUI (CustomTkinter dark mode) — alat audio & video untuk YouTube.
 
-Dua mode:
+Empat mode:
   - Konversi     : tiap file audio jadi satu .mp4 (layar hitam) siap upload
   - Gabung Audio : beberapa rekaman digabung jadi SATU file (urut sesuai
                    daftar, bisa diatur ▲▼), hasil audio saja atau langsung .mp4
+  - Ekstrak Audio: ambil audio dari file video -> .m4a atau .mp4
+  - Potong Audio : bagi satu file jadi beberapa bagian (per durasi atau
+                   jumlah bagian), hasil .m4a atau .mp4
 
 Butuh:  customtkinter  (pip install customtkinter)
 """
@@ -17,6 +20,8 @@ import os
 import queue
 import sys
 import threading
+import time
+import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -29,13 +34,13 @@ ACCENT = "#2ea043"
 ACCENT_HOVER = "#3fb950"
 DANGER = "#f85149"
 DANGER_HOVER = "#ff6b64"
+WARN = "#d29922"
 MUTED = "#8b949e"
 TEXT = "#c9d1d9"
 PANEL = "#161b22"
 PANEL_DARK = "#11151c"
 BORDER = "#21262d"
 ROW = "#1b2029"
-ROW_HOVER = "#212734"
 BTN_NEUTRAL = "#2d333e"
 BTN_NEUTRAL_HOVER = "#3b4453"
 
@@ -43,13 +48,27 @@ FONT = "Segoe UI"
 
 MODE_CONVERT = "Konversi"
 MODE_STITCH = "Gabung Audio"
+MODE_EXTRACT = "Ekstrak Audio"
+MODE_SPLIT = "Potong Audio"
 
+MODES = (MODE_CONVERT, MODE_STITCH, MODE_EXTRACT, MODE_SPLIT)
+
+# Label tombol aksi per mode.
+ACTION_LABEL = {
+    MODE_CONVERT: "Convert",
+    MODE_STITCH: "Gabung Jadi Satu",
+    MODE_EXTRACT: "Ekstrak Sekarang",
+    MODE_SPLIT: "Potong Sekarang",
+}
+
+SPLIT_EVERY = "Tiap durasi"
+SPLIT_PARTS = "Jumlah bagian"
+
+
+# ------------------------------------------------------------- utilitas
 
 def _elide(text, limit):
-    """Potong teks panjang di tengah supaya tidak merusak layout.
-
-    'C:\\Users\\...\\rekaman-penting.m4a' -> 'C:\\Users\\...\\rekaman-penting.m4a'
-    """
+    """Potong teks panjang di tengah supaya tidak merusak layout."""
     text = str(text)
     if limit <= 8 or len(text) <= limit:
         return text
@@ -64,7 +83,6 @@ def open_in_explorer(path):
     import subprocess
     try:
         if os.name == "nt":
-            # os.startfile membuka folder; untuk menyorot file pakai explorer.
             # Semua lewat subprocess tanpa jendela supaya tidak ada console
             # yang berkedip (sama seperti pemanggilan ffmpeg).
             if os.path.isfile(path):
@@ -82,6 +100,61 @@ def open_in_explorer(path):
         return False
 
 
+def log_dir():
+    """Folder log (dibuat kalau belum ada)."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "m4a2yt", "logs")
+
+
+def write_crash_log(exc_type, exc_value, exc_tb):
+    """
+    Simpan jejak error ke file log. Return path log (atau None kalau gagal).
+
+    Berguna untuk .exe tanpa console: user tidak melihat traceback, tapi
+    kita tetap punya bukti untuk didiagnosis.
+    """
+    try:
+        folder = log_dir()
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "error-{}.log".format(
+            time.strftime("%Y%m%d-%H%M%S")))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("m4a2yt {}\n".format(core.__version__))
+            f.write("waktu : {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
+            f.write("python: {}\n".format(sys.version.replace("\n", " ")))
+            f.write("exe   : {}\n\n".format(sys.executable))
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+        return path
+    except Exception:
+        return None
+
+
+def install_crash_handlers():
+    """
+    Tangkap error yang tidak tertangani supaya tidak muncul dialog "Fatal
+    error" bawaan PyInstaller (yang bikin user awam panik).
+    """
+    def _hook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            return
+        path = write_crash_log(exc_type, exc_value, exc_tb)
+        try:
+            messagebox.showerror(
+                "m4a2yt",
+                "Terjadi kesalahan tak terduga.\n\n"
+                "Aplikasi akan ditutup. Detail error disimpan di:\n"
+                "{}".format(path or "(log tidak bisa ditulis)"))
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+    try:
+        threading.excepthook = lambda a: _hook(
+            a.exc_type, a.exc_value, a.exc_traceback)
+    except Exception:
+        pass
+
+
 class M4a2YtApp(ctk.CTk):
     def __init__(self):
         ctk.set_appearance_mode("dark")
@@ -91,9 +164,10 @@ class M4a2YtApp(ctk.CTk):
         # Console kosong tidak perlu muncul saat .exe dijalankan (lihat core).
         core.hide_own_console()
 
-        self.title("m4a2yt — Rekaman M4A ke YouTube")
-        self.geometry("880x900")
-        self.minsize(760, 720)
+        self.title("m4a2yt — Audio & Video untuk YouTube")
+        self.geometry("900x920")
+        self.minsize(780, 760)
+        self._set_icon()
 
         self.files = []              # urutan = urutan gabung
         self.meta = {}               # path -> {"duration": float, "size": int}
@@ -102,6 +176,10 @@ class M4a2YtApp(ctk.CTk):
         self.mode = tk.StringVar(value=MODE_CONVERT)
         self.stitch_name = tk.StringVar(value="")
         self.stitch_mp4 = tk.BooleanVar(value=True)
+        self.fmt_extract = tk.StringVar(value="M4A")
+        self.fmt_split = tk.StringVar(value="M4A")
+        self.split_mode = tk.StringVar(value=SPLIT_EVERY)
+        self.split_value = tk.StringVar(value="5m")
         self.res_label = tk.StringVar(value=list(core.RES_CHOICES)[0])
         self.cover_path = tk.StringVar(value="")
 
@@ -122,49 +200,69 @@ class M4a2YtApp(ctk.CTk):
         # belakang tetap ter-update walaupun belum ada proses konversi.
         self.after(80, self._poll)
 
+    # ------------------------------------------------------------ ikon
+    def _set_icon(self):
+        """Pasang ikon aplikasi (kalau file aset tersedia)."""
+        path = core.asset_path("app.ico")
+        if not path:
+            return
+        try:
+            self.iconbitmap(path)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1, minsize=230)   # daftar file melar
+        self.grid_rowconfigure(3, weight=1, minsize=190)   # daftar file melar
 
         # --- Header -----------------------------------------------------
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 4))
         header.grid_columnconfigure(0, weight=1)
 
-        title = ctk.CTkLabel(
-            header, text="m4a2yt", font=ctk.CTkFont(FONT, 26, "bold"),
-            anchor="w")
-        title.grid(row=0, column=0, sticky="w")
+        title_row = ctk.CTkFrame(header, fg_color="transparent")
+        title_row.grid(row=0, column=0, columnspan=2, sticky="ew")
+        title_row.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            title_row, text="m4a2yt", font=ctk.CTkFont(FONT, 26, "bold"),
+            anchor="w").grid(row=0, column=0, sticky="w")
+
+        ctk.CTkLabel(
+            title_row, text="v" + core.__version__,
+            font=ctk.CTkFont(FONT, 11), text_color=MUTED, anchor="w"
+        ).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=(10, 0))
 
         self.lbl_status = ctk.CTkLabel(
             header, text="", font=ctk.CTkFont(FONT, 12),
             text_color=MUTED, anchor="e")
         self.lbl_status.grid(row=0, column=1, sticky="e")
 
-        sub = ctk.CTkLabel(
-            header, text="Rekaman audio  →  video MP4 siap upload YouTube",
-            font=ctk.CTkFont(FONT, 13), text_color=MUTED, anchor="w")
-        sub.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ctk.CTkLabel(
+            header,
+            text="Rekaman audio & video  →  siap upload YouTube",
+            font=ctk.CTkFont(FONT, 13), text_color=MUTED, anchor="w"
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         # --- Mode -------------------------------------------------------
         self.seg = ctk.CTkSegmentedButton(
-            self, values=[MODE_CONVERT, MODE_STITCH], variable=self.mode,
+            self, values=list(MODES), variable=self.mode,
             command=self._on_mode, height=36,
-            font=ctk.CTkFont(FONT, 13, "bold"))
+            font=ctk.CTkFont(FONT, 12, "bold"))
         self.seg.grid(row=1, column=0, sticky="ew", padx=24, pady=(10, 8))
 
-        # --- Opsi gabung (hanya di mode Gabung Audio) --------------------
+        # --- Opsi gabung ------------------------------------------------
         self.frame_stitch = ctk.CTkFrame(self, corner_radius=12,
                                          fg_color=PANEL, border_width=1,
                                          border_color=BORDER)
         self.frame_stitch.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 8))
         self.frame_stitch.grid_columnconfigure(1, weight=1)
 
-        lbl_name = ctk.CTkLabel(
+        ctk.CTkLabel(
             self.frame_stitch, text="Nama hasil",
-            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w")
-        lbl_name.grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(12, 4))
+            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
+        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(12, 4))
 
         self.ent_name = ctk.CTkEntry(
             self.frame_stitch, textvariable=self.stitch_name, height=32,
@@ -176,9 +274,78 @@ class M4a2YtApp(ctk.CTk):
             self.frame_stitch,
             text="Langsung jadikan MP4 (siap upload YouTube)",
             variable=self.stitch_mp4, checkbox_width=20, checkbox_height=20,
-            font=ctk.CTkFont(FONT, 12))
+            font=ctk.CTkFont(FONT, 12), command=self._refresh_options)
         self.chk_mp4.grid(row=1, column=0, columnspan=3, sticky="w",
                           padx=14, pady=(2, 12))
+
+        # --- Opsi ekstrak ------------------------------------------------
+        self.frame_extract = ctk.CTkFrame(self, corner_radius=12,
+                                          fg_color=PANEL, border_width=1,
+                                          border_color=BORDER)
+        self.frame_extract.grid(row=2, column=0, sticky="ew", padx=24,
+                                pady=(0, 8))
+        self.frame_extract.grid_columnconfigure(3, weight=1)
+
+        ctk.CTkLabel(
+            self.frame_extract, text="Format hasil",
+            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
+        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=12)
+
+        self.seg_fmt_extract = ctk.CTkSegmentedButton(
+            self.frame_extract, values=["M4A", "MP4"],
+            variable=self.fmt_extract, command=lambda _v: self._refresh_options(),
+            width=150, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
+        self.seg_fmt_extract.grid(row=0, column=1, sticky="w", pady=12)
+
+        ctk.CTkLabel(
+            self.frame_extract,
+            text="M4A = audio saja (kualitas asli)   ·   "
+                 "MP4 = video siap upload YouTube",
+            font=ctk.CTkFont(FONT, 11), text_color=MUTED, anchor="w"
+        ).grid(row=0, column=2, columnspan=2, sticky="w", padx=(14, 14))
+
+        # --- Opsi potong -------------------------------------------------
+        self.frame_split = ctk.CTkFrame(self, corner_radius=12,
+                                        fg_color=PANEL, border_width=1,
+                                        border_color=BORDER)
+        self.frame_split.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 8))
+        self.frame_split.grid_columnconfigure(4, weight=1)
+
+        ctk.CTkLabel(
+            self.frame_split, text="Cara potong",
+            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
+        ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(12, 4))
+
+        self.seg_split = ctk.CTkSegmentedButton(
+            self.frame_split, values=[SPLIT_EVERY, SPLIT_PARTS],
+            variable=self.split_mode, command=self._on_split_mode,
+            width=220, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
+        self.seg_split.grid(row=0, column=1, sticky="w", pady=(12, 4))
+
+        self.ent_split = ctk.CTkEntry(
+            self.frame_split, textvariable=self.split_value, width=110,
+            height=30, justify="center",
+            placeholder_text="10m")
+        self.ent_split.grid(row=0, column=2, sticky="w", padx=(8, 16),
+                            pady=(12, 4))
+        self.ent_split.bind("<KeyRelease>", lambda _e: self._update_split_preview())
+
+        ctk.CTkLabel(
+            self.frame_split, text="Format hasil",
+            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
+        ).grid(row=0, column=3, sticky="w", padx=(0, 10), pady=(12, 4))
+
+        self.seg_fmt_split = ctk.CTkSegmentedButton(
+            self.frame_split, values=["M4A", "MP4"],
+            variable=self.fmt_split, command=lambda _v: self._refresh_options(),
+            width=150, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
+        self.seg_fmt_split.grid(row=0, column=4, sticky="w", pady=(12, 4))
+
+        self.lbl_split_preview = ctk.CTkLabel(
+            self.frame_split, text="", font=ctk.CTkFont(FONT, 11),
+            text_color=MUTED, anchor="w")
+        self.lbl_split_preview.grid(row=1, column=0, columnspan=5, sticky="ew",
+                                    padx=14, pady=(0, 12))
 
         # --- Daftar file ------------------------------------------------
         frame_files = ctk.CTkFrame(self, corner_radius=12, fg_color=PANEL,
@@ -220,16 +387,15 @@ class M4a2YtApp(ctk.CTk):
 
         self.lbl_empty = None
 
-        # --- Opsi keluaran (satu panel: lokasi + resolusi + latar) ------
+        # --- Opsi keluaran (lokasi + resolusi + latar) -------------------
         frame_out = ctk.CTkFrame(self, corner_radius=12, fg_color=PANEL,
                                  border_width=1, border_color=BORDER)
         frame_out.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 8))
         frame_out.grid_columnconfigure(0, weight=1)
 
-        lbl_out = ctk.CTkLabel(
+        ctk.CTkLabel(
             frame_out, text="Hasil", font=ctk.CTkFont(FONT, 14, "bold"),
-            anchor="w")
-        lbl_out.grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+            anchor="w").grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
 
         dest = ctk.CTkFrame(frame_out, fg_color="transparent")
         dest.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 2))
@@ -267,41 +433,43 @@ class M4a2YtApp(ctk.CTk):
             command=self._open_output, state="disabled")
         self.btn_open_out.grid(row=1, column=3, sticky="e", pady=(2, 4))
 
-        extras = ctk.CTkFrame(frame_out, fg_color="transparent")
-        extras.grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 12))
-        extras.grid_columnconfigure(3, weight=1)
+        # Baris resolusi + latar: hanya relevan kalau hasilnya video.
+        self.frame_extras = ctk.CTkFrame(frame_out, fg_color="transparent")
+        self.frame_extras.grid(row=2, column=0, sticky="ew", padx=14,
+                               pady=(4, 12))
+        self.frame_extras.grid_columnconfigure(3, weight=1)
 
-        lbl_res = ctk.CTkLabel(
-            extras, text="Resolusi", font=ctk.CTkFont(FONT, 12, "bold"),
-            anchor="w")
-        lbl_res.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ctk.CTkLabel(
+            self.frame_extras, text="Resolusi",
+            font=ctk.CTkFont(FONT, 12, "bold"), anchor="w"
+        ).grid(row=0, column=0, sticky="w", padx=(0, 8))
 
         self.opt_res = ctk.CTkOptionMenu(
-            extras, values=list(core.RES_CHOICES), variable=self.res_label,
-            width=168, height=30, font=ctk.CTkFont(FONT, 12),
-            fg_color=BTN_NEUTRAL, button_color=BTN_NEUTRAL_HOVER,
-            button_hover_color="#4b5563")
+            self.frame_extras, values=list(core.RES_CHOICES),
+            variable=self.res_label, width=168, height=30,
+            font=ctk.CTkFont(FONT, 12), fg_color=BTN_NEUTRAL,
+            button_color=BTN_NEUTRAL_HOVER, button_hover_color="#4b5563")
         self.opt_res.grid(row=0, column=1, sticky="w")
 
-        lbl_cover = ctk.CTkLabel(
-            extras, text="Latar", font=ctk.CTkFont(FONT, 12, "bold"),
-            anchor="w")
-        lbl_cover.grid(row=0, column=2, sticky="w", padx=(18, 8))
+        ctk.CTkLabel(
+            self.frame_extras, text="Latar",
+            font=ctk.CTkFont(FONT, 12, "bold"), anchor="w"
+        ).grid(row=0, column=2, sticky="w", padx=(18, 8))
 
         self.ent_cover = ctk.CTkEntry(
-            extras, textvariable=self.cover_path, height=30,
+            self.frame_extras, textvariable=self.cover_path, height=30,
             placeholder_text="hitam polos (default) — atau pilih gambar")
         self.ent_cover.grid(row=0, column=3, sticky="ew", padx=(0, 8))
 
         self.btn_cover = ctk.CTkButton(
-            extras, text="Pilih", width=64, height=30,
+            self.frame_extras, text="Pilih", width=64, height=30,
             fg_color=BTN_NEUTRAL, hover_color=BTN_NEUTRAL_HOVER,
             command=self.pick_cover)
         self.btn_cover.grid(row=0, column=4, sticky="e", padx=(0, 6))
 
         self.btn_cover_clear = ctk.CTkButton(
-            extras, text="✕", width=30, height=30, fg_color="transparent",
-            hover_color=BTN_NEUTRAL, text_color=MUTED,
+            self.frame_extras, text="✕", width=30, height=30,
+            fg_color="transparent", hover_color=BTN_NEUTRAL, text_color=MUTED,
             command=lambda: self.cover_path.set(""))
         self.btn_cover_clear.grid(row=0, column=5, sticky="e")
 
@@ -347,29 +515,91 @@ class M4a2YtApp(ctk.CTk):
         self.txt.grid(row=8, column=0, sticky="ew", padx=24, pady=(0, 18))
         self.txt.tag_config("ok", foreground=ACCENT)
         self.txt.tag_config("err", foreground=DANGER)
-        self.txt.tag_config("warn", foreground="#d29922")
+        self.txt.tag_config("warn", foreground=WARN)
         self.txt.tag_config("default", foreground=TEXT)
         self.txt.configure(state="disabled")
 
     # --------------------------------------------------------------- mode
     def _on_mode(self, value=None):
-        """Pindah mode Konversi <-> Gabung Audio; atur widget yang terlihat."""
+        """Pindah mode; tampilkan opsi yang relevan dan sesuaikan teks UI."""
         mode = value or self.mode.get()
         self.mode.set(mode)
+        self._refresh_options()
+
+    def _on_split_mode(self, value=None):
+        """Ganti cara potong: per durasi <-> jumlah bagian."""
+        mode = value or self.split_mode.get()
+        self.split_mode.set(mode)
+        if mode == SPLIT_PARTS:
+            self.ent_split.configure(placeholder_text="3")
+            if core.parse_time_spec(self.split_value.get()) is not None:
+                self.split_value.set("3")
+        else:
+            self.ent_split.configure(placeholder_text="5m")
+            if str(self.split_value.get()).strip().isdigit():
+                self.split_value.set("5m")
+        self._update_split_preview()
+
+    def _refresh_options(self):
+        """Sinkronkan panel opsi, label tombol, dan daftar file dengan mode."""
+        mode = self.mode.get()
+
+        # Panel opsi: hanya satu yang tampil.
+        self.frame_stitch.grid_remove()
+        self.frame_extract.grid_remove()
+        self.frame_split.grid_remove()
         if mode == MODE_STITCH:
             self.frame_stitch.grid()
-            self.btn_go.configure(text="Gabung Jadi Satu")
+        elif mode == MODE_EXTRACT:
+            self.frame_extract.grid()
+        elif mode == MODE_SPLIT:
+            self.frame_split.grid()
+
+        self.btn_go.configure(text=ACTION_LABEL.get(mode, "Convert"))
+
+        if mode == MODE_STITCH:
             self.lbl_files.configure(
                 text="File audio — urutan daftar = urutan hasil gabungan")
-            self.rb_same.configure(
-                text="Folder yang sama dengan file pertama")
+            self.rb_same.configure(text="Folder yang sama dengan file pertama")
+        elif mode == MODE_EXTRACT:
+            self.lbl_files.configure(
+                text="File video atau audio — audionya akan diambil")
+            self.rb_same.configure(text="Folder yang sama dengan file input")
+        elif mode == MODE_SPLIT:
+            self.lbl_files.configure(
+                text="File yang akan dipotong (satu file = beberapa bagian)")
+            self.rb_same.configure(text="Folder yang sama dengan file input")
         else:
-            self.frame_stitch.grid_remove()
-            self.btn_go.configure(text="Convert")
             self.lbl_files.configure(text="File audio")
-            self.rb_same.configure(
-                text="Folder yang sama dengan file input")
+            self.rb_same.configure(text="Folder yang sama dengan file input")
+
+        # Resolusi & latar hanya berguna kalau hasilnya video.
+        if self._output_is_video():
+            self.frame_extras.grid()
+        else:
+            self.frame_extras.grid_remove()
+
         self._render_files()
+        self._update_split_preview()
+
+    def _output_is_video(self):
+        """True kalau mode + opsi saat ini menghasilkan file video."""
+        mode = self.mode.get()
+        if mode == MODE_CONVERT:
+            return True
+        if mode == MODE_STITCH:
+            return bool(self.stitch_mp4.get())
+        if mode == MODE_EXTRACT:
+            return self.fmt_extract.get().upper().startswith("MP4")
+        if mode == MODE_SPLIT:
+            return self.fmt_split.get().upper().startswith("MP4")
+        return True
+
+    def _active_format(self):
+        """Format hasil untuk mode ekstrak/potong: 'm4a' atau 'mp4'."""
+        label = (self.fmt_split.get() if self.mode.get() == MODE_SPLIT
+                 else self.fmt_extract.get())
+        return "mp4" if label.upper().startswith("MP4") else "m4a"
 
     def _toggle_out(self):
         on = self.out_choice.get() == "custom"
@@ -381,12 +611,28 @@ class M4a2YtApp(ctk.CTk):
 
     # -------------------------------------------------------------- aksi
     def pick_files(self):
-        paths = filedialog.askopenfilenames(
-            title="Pilih file audio",
-            filetypes=[("File audio", "*.m4a *.m4b *.mp3 *.wav *.aac *.flac "
-                                     "*.ogg *.opus *.wma *.aiff"),
-                       ("Rekaman M4A", "*.m4a"),
-                       ("Semua file", "*.*")])
+        mode = self.mode.get()
+        if mode in (MODE_EXTRACT, MODE_SPLIT):
+            title = ("Pilih video atau audio" if mode == MODE_EXTRACT
+                     else "Pilih file yang akan dipotong")
+            filetypes = [
+                ("Video & audio",
+                 "*.mp4 *.m4v *.mkv *.mov *.avi *.webm *.flv *.wmv *.ts "
+                 "*.mpg *.mpeg *.3gp *.m4a *.mp3 *.wav *.aac *.flac *.ogg "
+                 "*.opus *.wma *.aiff"),
+                ("Video", "*.mp4 *.mkv *.mov *.avi *.webm"),
+                ("Audio", "*.m4a *.mp3 *.wav *.aac *.flac *.ogg *.opus"),
+                ("Semua file", "*.*"),
+            ]
+        else:
+            title = "Pilih file audio"
+            filetypes = [
+                ("File audio", "*.m4a *.m4b *.mp3 *.wav *.aac *.flac "
+                               "*.ogg *.opus *.wma *.aiff"),
+                ("Rekaman M4A", "*.m4a"),
+                ("Semua file", "*.*"),
+            ]
+        paths = filedialog.askopenfilenames(title=title, filetypes=filetypes)
         added = [p for p in paths if p not in self.files]
         self.files.extend(added)
         self._render_files()
@@ -451,8 +697,12 @@ class M4a2YtApp(ctk.CTk):
                 try:
                     info = core.probe_media(p, ffprobe)
                     size = os.path.getsize(p)
-                    self.meta[p] = {"duration": info.get("duration") or 0.0,
-                                    "size": size}
+                    self.meta[p] = {
+                        "duration": info.get("duration") or 0.0,
+                        "size": size,
+                        "has_video": bool(info.get("has_video")),
+                        "has_audio": bool(info.get("has_audio")),
+                    }
                 except OSError:
                     pass
             self._q.put(("meta", None, None))
@@ -465,12 +715,18 @@ class M4a2YtApp(ctk.CTk):
         self._update_summary()
 
         if not self.files:
+            if self.mode.get() == MODE_EXTRACT:
+                hint = ("Belum ada file.\nKlik \u201c+ Tambah File\u201d untuk "
+                        "memilih video.")
+            elif self.mode.get() == MODE_SPLIT:
+                hint = ("Belum ada file.\nKlik \u201c+ Tambah File\u201d untuk "
+                        "memilih rekaman yang mau dipotong.")
+            else:
+                hint = ("Belum ada file.\nKlik \u201c+ Tambah File\u201d untuk "
+                        "memilih rekaman.")
             self.lbl_empty = ctk.CTkLabel(
-                self.scroll,
-                text="Belum ada file.\nKlik \u201c+ Tambah File\u201d untuk "
-                     "memilih rekaman.",
-                font=ctk.CTkFont(FONT, 13), text_color=MUTED,
-                justify="center", anchor="center")
+                self.scroll, text=hint, font=ctk.CTkFont(FONT, 13),
+                text_color=MUTED, justify="center", anchor="center")
             self.lbl_empty.grid(row=0, column=0, sticky="ew", pady=44)
             return
 
@@ -528,6 +784,8 @@ class M4a2YtApp(ctk.CTk):
             bits.append(core.human_duration(dur))
         if size:
             bits.append("{:.1f} MB".format(size / (1024 * 1024)))
+        if info.get("has_video"):
+            bits.append("video")
         bits.append(os.path.dirname(path))
         sub_lbl = ctk.CTkLabel(
             row, text=_elide("  ·  ".join(bits), 86),
@@ -559,6 +817,72 @@ class M4a2YtApp(ctk.CTk):
         if total_size:
             parts.append("{:.1f} MB".format(total_size / (1024 * 1024)))
         self.lbl_summary.configure(text="  ·  ".join(parts))
+
+    def _split_params(self):
+        """Baca opsi potong. Return (kwargs, pesan_error)."""
+        raw = self.split_value.get().strip()
+        if self.split_mode.get() == SPLIT_PARTS:
+            try:
+                parts = int(raw)
+            except (TypeError, ValueError):
+                return (None, "Jumlah bagian harus angka (contoh: 3).")
+            if parts < 1:
+                return (None, "Jumlah bagian minimal 1.")
+            return ({"parts": parts}, None)
+        every = core.parse_time_spec(raw)
+        if every is None:
+            return (None, "Durasi potong tidak valid. Contoh: 10m, 90s, 1:30.")
+        return ({"every": every}, None)
+
+    def _update_split_preview(self):
+        if not hasattr(self, "lbl_split_preview"):
+            return
+        if self.mode.get() != MODE_SPLIT:
+            return
+        if not self.files:
+            self.lbl_split_preview.configure(
+                text="Tambahkan file untuk melihat hasil pembagiannya.",
+                text_color=MUTED)
+            return
+
+        kwargs, err = self._split_params()
+        if err:
+            self.lbl_split_preview.configure(text=err, text_color=WARN)
+            return
+
+        durs = [(self.meta.get(p) or {}).get("duration") or 0.0
+                for p in self.files]
+        if not any(durs):
+            self.lbl_split_preview.configure(
+                text="Durasi belum terbaca — coba lagi sebentar.",
+                text_color=MUTED)
+            return
+
+        info = core.summarize_split(durs, **kwargs)
+        if not info["ok"]:
+            self.lbl_split_preview.configure(
+                text="Pembagian tidak valid untuk file sependek ini.",
+                text_color=WARN)
+            return
+
+        if len(self.files) == 1:
+            shown = [core.human_duration(x) for x in info["first"][:6]]
+            extra = "" if len(info["first"]) <= 6 else "  …"
+            text = "Akan jadi {} bagian: {}{}".format(
+                info["total"], " · ".join(shown), extra)
+            if info["total"] <= 1:
+                # Jangan biarkan user mengira sudah terpotong padahal tidak.
+                text = ("File ini lebih pendek dari batas potong, jadi hasilnya "
+                        "tetap 1 file. Kecilkan durasinya kalau memang mau "
+                        "dipotong.")
+                self.lbl_split_preview.configure(text=text, text_color=WARN)
+                return
+            self.lbl_split_preview.configure(text=text, text_color=MUTED)
+        else:
+            self.lbl_split_preview.configure(
+                text="{} file → total {} bagian".format(
+                    len(self.files), info["total"]),
+                text_color=MUTED)
 
     # ---------------------------------------------------------------- log
     def _log(self, msg, color="default"):
@@ -592,11 +916,19 @@ class M4a2YtApp(ctk.CTk):
             self._log("ffmpeg tidak ditemukan — lihat README.md.", "err")
             return
 
-        stitch = self.mode.get() == MODE_STITCH
-        if stitch and len(self.files) < 2:
+        mode = self.mode.get()
+
+        if mode == MODE_STITCH and len(self.files) < 2:
             self._log("Gabung butuh minimal 2 file. Tambah file lagi, "
                       "atau pakai mode Konversi.", "err")
             return
+
+        split_kwargs = None
+        if mode == MODE_SPLIT:
+            split_kwargs, err = self._split_params()
+            if err:
+                self._log(err, "err")
+                return
 
         if self.out_choice.get() == "custom":
             out_dir = self.out_dir.get().strip()
@@ -623,8 +955,8 @@ class M4a2YtApp(ctk.CTk):
 
         self._running = True
         self._cancel.clear()
-        self._job_mode = self.mode.get()
-        self._job_total = 1 if stitch else len(files)
+        self._job_mode = mode
+        self._job_total = 1 if mode in (MODE_STITCH, MODE_SPLIT) else len(files)
         self._last_out = out_dir
 
         self.btn_go.configure(state="disabled", text="Memproses...",
@@ -637,17 +969,25 @@ class M4a2YtApp(ctk.CTk):
         self.txt.delete("1.0", "end")
         self.txt.configure(state="disabled")
         self.progress.set(0)
-        self.lbl_progress.configure(text="Menyiapkan...", text_color=MUTED)
+        self._stage_text = "Menyiapkan..."
+        self.lbl_progress.configure(text=self._stage_text, text_color=MUTED)
 
         res = core.RES_CHOICES.get(self.res_label.get(), core.DEFAULT_RES)
+        fmt = self._active_format()
 
-        if stitch:
-            target = self._worker_stitch
-            args = (files, ffmpeg, out_dir, self.stitch_name.get().strip(),
-                    bool(self.stitch_mp4.get()), res, cover)
+        if mode == MODE_STITCH:
+            target, args = self._worker_stitch, (
+                files, ffmpeg, out_dir, self.stitch_name.get().strip(),
+                bool(self.stitch_mp4.get()), res, cover)
+        elif mode == MODE_EXTRACT:
+            target, args = self._worker_extract, (
+                files, ffmpeg, out_dir, fmt, res, cover)
+        elif mode == MODE_SPLIT:
+            target, args = self._worker_split, (
+                files, ffmpeg, out_dir, split_kwargs, fmt, res, cover)
         else:
-            target = self._worker_convert
-            args = (files, ffmpeg, out_dir, res, cover)
+            target, args = self._worker_convert, (
+                files, ffmpeg, out_dir, res, cover)
 
         threading.Thread(target=self._guarded, args=(target, args),
                          daemon=True).start()
@@ -657,6 +997,7 @@ class M4a2YtApp(ctk.CTk):
         try:
             target(*args)
         except Exception as e:                      # noqa: BLE001
+            write_crash_log(*sys.exc_info())
             self._q.put(("err", "Kesalahan tak terduga: {!r}\n".format(e),
                          self._job_total))
             self._q.put(("done", 0, self._job_total))
@@ -720,6 +1061,80 @@ class M4a2YtApp(ctk.CTk):
 
         self._q.put(("done", 1 if res_one.ok else 0, 1, cancelled))
 
+    def _worker_extract(self, files, ffmpeg, out_dir, out_format, res, cover):
+        total = len(files)
+        ok_count = 0
+        cancelled = False
+
+        for i, src in enumerate(files, 1):
+            if self._cancel.is_set():
+                cancelled = True
+                break
+
+            name = os.path.basename(src)
+            self._q.put(("stage", "Mengekstrak {}/{}: {}".format(
+                i, total, name), i))
+
+            def _prog(ratio, i=i, total=total):
+                self._q.put(("progress", (i - 1 + ratio) / total, i))
+
+            res_one = core.extract_audio(
+                src, ffmpeg, out_format=out_format, out_dir=out_dir,
+                res=res, cover=cover, progress_cb=_prog, cancel=self._cancel)
+
+            if res_one.ok:
+                ok_count += 1
+                self._q.put(("ok", "[✓] {} → {}\n      ({}, audio {})".format(
+                    name, os.path.basename(res_one.dst or ""),
+                    res_one.info, res_one.note), i))
+            elif "dibatalkan" in (res_one.info or "").lower():
+                cancelled = True
+                break
+            else:
+                self._q.put(("err", "[✗] {} GAGAL — {}".format(
+                    name, res_one.info), i))
+
+        self._q.put(("done", ok_count, total, cancelled))
+
+    def _worker_split(self, files, ffmpeg, out_dir, split_kwargs, out_format,
+                      res, cover):
+        total = len(files)
+        ok_count = 0
+        parts_total = 0
+        cancelled = False
+
+        for i, src in enumerate(files, 1):
+            if self._cancel.is_set():
+                cancelled = True
+                break
+
+            name = os.path.basename(src)
+            self._q.put(("stage", "Memotong {}/{}: {}".format(
+                i, total, name), i))
+
+            def _prog(ratio, i=i, total=total):
+                self._q.put(("progress", (i - 1 + ratio) / total, i))
+
+            multi = core.split_audio(
+                src, ffmpeg, out_dir=out_dir, out_format=out_format,
+                res=res, cover=cover, progress_cb=_prog,
+                cancel=self._cancel, **(split_kwargs or {}))
+
+            if multi.ok:
+                ok_count += 1
+                parts_total += len(multi.outputs)
+                self._q.put(("ok", "[✓] {} → {} bagian\n      ({}, audio {})"
+                             .format(name, len(multi.outputs),
+                                     multi.info, multi.note), i))
+            elif "dibatalkan" in (multi.info or "").lower():
+                cancelled = True
+                break
+            else:
+                self._q.put(("err", "[✗] {} GAGAL — {}".format(
+                    name, multi.info), i))
+
+        self._q.put(("done", ok_count, total, cancelled, parts_total))
+
     def cancel(self):
         if self._running:
             self._cancel.set()
@@ -753,6 +1168,7 @@ class M4a2YtApp(ctk.CTk):
 
                 if kind == "meta":
                     self._render_files()
+                    self._update_split_preview()
                     continue
 
                 if kind == "ok":
@@ -770,13 +1186,12 @@ class M4a2YtApp(ctk.CTk):
             pass
         self.after(80, self._poll)
 
-    def _finish(self, ok_count, total, cancelled=False):
+    def _finish(self, ok_count, total, cancelled=False, parts_total=0):
         self.progress.set(1.0 if not cancelled else self.progress.get())
         self._running = False
         self.btn_go.configure(
             state="normal",
-            text="Gabung Jadi Satu" if self._job_mode == MODE_STITCH
-            else "Convert",
+            text=ACTION_LABEL.get(self._job_mode, "Convert"),
             fg_color=ACCENT, text_color="#ffffff")
         self.btn_cancel.configure(state="disabled", text="Batal")
         self.seg.configure(state="normal")
@@ -784,38 +1199,40 @@ class M4a2YtApp(ctk.CTk):
         self.btn_clear.configure(state="normal")
 
         if cancelled:
-            self.lbl_progress.configure(text="Dibatalkan.", text_color="#d29922")
+            self.lbl_progress.configure(text="Dibatalkan.", text_color=WARN)
             self._log("Dibatalkan oleh pengguna.", "warn")
             return
 
-        if self._job_mode == MODE_STITCH:
-            if ok_count:
+        if ok_count:
+            self.btn_open_out.configure(state="normal")
+            if self._job_mode == MODE_SPLIT:
+                self.lbl_progress.configure(
+                    text="Selesai — {} bagian siap.".format(parts_total),
+                    text_color=ACCENT)
+            elif self._job_mode == MODE_STITCH:
                 self.lbl_progress.configure(text="Selesai — hasil siap.",
                                             text_color=ACCENT)
-                self._log("Selesai: gabungan berhasil.", "ok")
-                self.btn_open_out.configure(state="normal")
-                self._last_out = self._last_out or (
-                    self.files[0] and os.path.dirname(self.files[0]))
+            elif self._job_mode == MODE_EXTRACT:
+                self.lbl_progress.configure(
+                    text="Selesai — {} file diekstrak.".format(ok_count),
+                    text_color=ACCENT)
             else:
-                self.lbl_progress.configure(text="Gagal menggabung.",
-                                            text_color=DANGER)
-                self._log("Selesai: gabungan GAGAL.", "err")
-        else:
-            if ok_count == total:
                 self.lbl_progress.configure(
                     text="Selesai — {} file berhasil.".format(ok_count),
                     text_color=ACCENT)
-            elif ok_count:
-                self.lbl_progress.configure(
-                    text="Selesai — {} dari {} file berhasil.".format(
-                        ok_count, total), text_color="#d29922")
-            else:
-                self.lbl_progress.configure(text="Semua file gagal.",
-                                            text_color=DANGER)
+        else:
+            self.lbl_progress.configure(text="Gagal.", text_color=DANGER)
+
+        if self._job_mode == MODE_STITCH:
+            self._log("Selesai: gabungan {}.".format(
+                "berhasil" if ok_count else "GAGAL"),
+                "ok" if ok_count else "err")
+        elif self._job_mode == MODE_SPLIT:
+            self._log("Selesai: {} bagian dari {} file.".format(
+                parts_total, ok_count), "ok" if ok_count else "err")
+        else:
             self._log("Selesai: {} dari {} file berhasil.".format(
                 ok_count, total), "ok" if ok_count else "err")
-            if ok_count:
-                self.btn_open_out.configure(state="normal")
 
     def _on_close(self):
         if self._running:
@@ -829,9 +1246,22 @@ class M4a2YtApp(ctk.CTk):
 
 
 def main():
-    app = M4a2YtApp()
-    app.mainloop()
+    install_crash_handlers()
+    try:
+        app = M4a2YtApp()
+        app.mainloop()
+        return 0
+    except Exception:                              # noqa: BLE001
+        path = write_crash_log(*sys.exc_info())
+        try:
+            messagebox.showerror(
+                "m4a2yt",
+                "Aplikasi gagal dijalankan.\n\nDetail error disimpan di:\n{}"
+                .format(path or "(log tidak bisa ditulis)"))
+        except Exception:
+            pass
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -7,20 +7,21 @@ GUI benar-benar bisa dibuka tanpa error sebelum di-bundle jadi .exe.
 
 Yang diuji:
   1. App bisa dibuat & tampil (mainloop jalan sebentar).
-  2. Pindah mode Konversi <-> Gabung Audio tidak error dan widget opsi
-     gabung muncul/hilang sebagaimana mestinya.
+  2. Keempat mode (Konversi, Gabung, Ekstrak, Potong) bisa dibuka dan panel
+     opsinya muncul/hilang sebagaimana mestinya.
   3. Tombol aksi ikut berganti label sesuai mode.
-  4. Daftar file: tambah, geser urutan (▲▼), hapus, dan ringkasan.
-  5. Kontrol opsi (resolusi, latar, folder tujuan) ada dan konsisten.
+  4. Opsi resolusi/latar hanya tampil kalau hasilnya video.
+  5. Daftar file: tambah, geser urutan (▲▼), hapus, dan ringkasan.
+  6. Kontrol opsi (folder tujuan) konsisten.
 """
 
 import os
 import sys
 
-import m4a2yt_gui as g
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+
+import m4a2yt_gui as g  # noqa: E402
 
 
 def _dummy_files(n=3):
@@ -41,13 +42,55 @@ def main():
         check(app.btn_go.cget("text") == "Convert", "label awal harus Convert")
         check(app.frame_stitch.winfo_manager() == "",
               "opsi gabung harus tersembunyi di mode Konversi")
+        check(app.frame_extras.winfo_manager() == "grid",
+              "opsi resolusi/latar harus tampil (Konversi -> MP4)")
 
-        # --- pindah ke Gabung Audio
+        # --- Gabung Audio
         app._on_mode(g.MODE_STITCH)
         check(app.frame_stitch.winfo_manager() == "grid",
               "opsi gabung harus tampil di mode Gabung Audio")
         check(app.btn_go.cget("text") == "Gabung Jadi Satu",
               "tombol harus berubah jadi Gabung Jadi Satu")
+        check(app.frame_extras.winfo_manager() == "grid",
+              "gabung default MP4 -> opsi video tampil")
+        app.stitch_mp4.set(False)
+        app._refresh_options()
+        check(app.frame_extras.winfo_manager() == "",
+              "gabung audio saja -> opsi video disembunyikan")
+        app.stitch_mp4.set(True)
+        app._refresh_options()
+
+        # --- Ekstrak Audio
+        app._on_mode(g.MODE_EXTRACT)
+        check(app.frame_extract.winfo_manager() == "grid",
+              "opsi ekstrak harus tampil")
+        check(app.frame_stitch.winfo_manager() == "",
+              "opsi gabung harus hilang di mode ekstrak")
+        check(app.btn_go.cget("text") == "Ekstrak Sekarang",
+              "tombol harus jadi Ekstrak Sekarang")
+        check(app.frame_extras.winfo_manager() == "",
+              "M4A -> opsi video tidak perlu tampil")
+        app.fmt_extract.set("MP4")
+        app._refresh_options()
+        check(app.frame_extras.winfo_manager() == "grid",
+              "MP4 -> opsi resolusi/latar tampil")
+        app.fmt_extract.set("M4A")
+        app._refresh_options()
+
+        # --- Potong Audio
+        app._on_mode(g.MODE_SPLIT)
+        check(app.frame_split.winfo_manager() == "grid",
+              "opsi potong harus tampil")
+        check(app.frame_extract.winfo_manager() == "",
+              "opsi ekstrak harus hilang di mode potong")
+        check(app.btn_go.cget("text") == "Potong Sekarang",
+              "tombol harus jadi Potong Sekarang")
+        app.split_mode.set(g.SPLIT_PARTS)
+        app._on_split_mode(g.SPLIT_PARTS)
+        check(app.split_value.get() == "3", "mode bagian -> nilai default 3")
+        app.split_mode.set(g.SPLIT_EVERY)
+        app._on_split_mode(g.SPLIT_EVERY)
+        check(app.split_value.get() == "5m", "mode durasi -> nilai default 5m")
 
         # --- balik ke Konversi
         app._on_mode(g.MODE_CONVERT)
@@ -98,6 +141,17 @@ def main():
         check(app.res_label.get() in g.core.RES_CHOICES,
               "pilihan resolusi harus valid")
         check(app.cover_path.get() == "", "latar default harus kosong (hitam)")
+
+        # --- validasi input potong
+        app._on_mode(g.MODE_SPLIT)
+        app.split_value.set("abc")
+        kwargs, err = app._split_params()
+        check(err is not None, "nilai potong tidak valid harus ditolak")
+        app.split_value.set("3")
+        app.split_mode.set(g.SPLIT_PARTS)
+        kwargs, err = app._split_params()
+        check(err is None and kwargs == {"parts": 3},
+              "mode bagian harus menghasilkan {'parts': 3}")
 
         # --- mulai tanpa file: harus ditolak dengan pesan, bukan crash
         app.clear_files()

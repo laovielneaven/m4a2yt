@@ -16,14 +16,25 @@ Fitur gabung (stitch):
   - make_video=True langsung menghasilkan MP4 (video hitam/cover), jadi
     sekali proses tanpa file antara.
 
+Fitur ekstrak (extract):
+  - Audio diambil dari file video (mp4/mkv/mov/avi/...). Hasilnya bisa .m4a
+    (audio saja, di-copy kalau AAC) atau .mp4 siap YouTube.
+
+Fitur potong (split):
+  - Satu file dibagi jadi beberapa bagian: potong berkala tiap N menit
+    (`every`) atau bagi rata jadi N bagian (`parts`). Tiap bagian bisa
+    .m4a atau .mp4.
+
 Catatan Windows: semua subprocess (ffmpeg/ffprobe) dibungkus flag
-CREATE_NO_WINDOW supaya TIDAK memunculkan jendela terminal/console saat
-dijalankan dari aplikasi GUI (--windowed).
+CREATE_NO_WINDOW + STARTUPINFO tersembunyi supaya TIDAK memunculkan jendela
+terminal/console saat dijalankan dari aplikasi GUI (--windowed).
 """
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,7 +42,7 @@ import tempfile
 import threading
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 DEFAULT_RES = "426x240"          # 240p, kecil
 DEFAULT_FPS = 10                 # video statis, fps kecil = file kecil
@@ -55,6 +66,19 @@ RES_CHOICES = {
 AUDIO_EXTS = (".m4a", ".m4b", ".mp3", ".wav", ".aac", ".flac",
               ".ogg", ".oga", ".opus", ".wma", ".aiff", ".m4r")
 
+# Ekstensi video yang audionya bisa diekstrak (ffmpeg membaca semuanya).
+VIDEO_EXTS = (".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".flv",
+              ".wmv", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".3gp",
+              ".ogv", ".webm")
+
+# Semua input yang bisa dipakai mode "potong" (audio maupun video).
+MEDIA_EXTS = AUDIO_EXTS + VIDEO_EXTS
+
+# Format hasil untuk mode ekstrak/potong (label GUI -> ekstensi).
+OUT_FORMATS = {"M4A (audio saja)": "m4a", "MP4 (siap YouTube)": "mp4"}
+
+MIN_PART_SECONDS = 0.5           # potongan lebih pendek dari ini tidak berguna
+
 FFMPEG_DOWNLOAD = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 
 CREATE_NO_WINDOW = 0x08000000    # Windows: jangan buka jendela console
@@ -72,6 +96,17 @@ class Result(NamedTuple):
     """
     ok: bool
     dst: Optional[str]
+    info: str
+    note: str
+
+
+class MultiResult(NamedTuple):
+    """Hasil operasi yang menghasilkan BANYAK file (potong audio).
+
+    ``outputs`` berisi path semua file yang berhasil dibuat.
+    """
+    ok: bool
+    outputs: List[str]
     info: str
     note: str
 
@@ -199,8 +234,18 @@ def ensure_dir(path):
 
 
 def is_audio_file(path):
-    """True kalau ekstensi termasuk yang didukung."""
+    """True kalau ekstensi termasuk audio yang didukung."""
     return os.path.splitext(path)[1].lower() in AUDIO_EXTS
+
+
+def is_video_file(path):
+    """True kalau ekstensi termasuk video yang didukung."""
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTS
+
+
+def is_media_file(path):
+    """True kalau audio ATAU video."""
+    return os.path.splitext(path)[1].lower() in MEDIA_EXTS
 
 
 def parse_res(res):
@@ -244,6 +289,28 @@ def unique_path(dst):
     while os.path.exists("{} ({}){}".format(base, i, ext)):
         i += 1
     return "{} ({}){}".format(base, i, ext)
+
+
+def _same_file(a, b):
+    """True kalau dua path menunjuk file yang sama (abaikan besar/kecil huruf)."""
+    try:
+        return (os.path.normcase(os.path.abspath(a))
+                == os.path.normcase(os.path.abspath(b)))
+    except Exception:
+        return False
+
+
+def _avoid_source(dst, src):
+    """
+    Pastikan file hasil tidak menunjuk file SUMBER itu sendiri.
+
+    Contoh nyata: ekstrak 'klip.mp4' jadi MP4 di folder yang sama akan
+    menghasilkan path yang sama persis. ffmpeg menolaknya ("Output same as
+    Input - exiting") dan dulu pesan itu membingungkan user.
+    """
+    if _same_file(dst, src):
+        return unique_path(dst)
+    return dst
 
 
 # ------------------------------------------------------------------ probe
@@ -490,6 +557,58 @@ def _video_input_args(res, cover, fps=DEFAULT_FPS, duration=0.0):
     return (["-f", "lavfi", "-i", color], [], [])
 
 
+def _audio_out_args(codec, out_format):
+    """
+    Opsi codec audio + catatan kualitas.
+
+    AAC selalu di-copy (kualitas asli, cepat). Codec lain di-re-encode AAC
+    192k karena MP4/M4A tidak bisa menyimpan semua codec.
+    """
+    if str(codec).lower() == "aac":
+        return (["-c:a", "copy"], "copy (asli)")
+    return (["-c:a", "aac", "-b:a", "192k"], "aac 192k")
+
+
+def _encode_one(src, ffmpeg, info, dst, duration, start=0.0, limit=0.0,
+                out_format="mp4", res=DEFAULT_RES, cover=None,
+                progress_cb: ProgressCb = None, cancel=None):
+    """
+    Encode SATU file (atau satu potongan) ke `dst`.
+
+    start : detik awal yang diambil (0 = dari awal)
+    limit : batas panjang hasil dalam detik (0 = ikut panjang sumber)
+    out_format : 'mp4' (video + audio) atau 'm4a' (audio saja)
+
+    Return tuple (returncode, stderr, note). Kode return sama seperti
+    `_run_ffmpeg` (-1 gagal start, -2 dibatalkan).
+    """
+    codec = (info or {}).get("codec") or ""
+    a_opts, note = _audio_out_args(codec, out_format)
+
+    seek = ["-ss", "{:.3f}".format(float(start))] if start and start > 0 else []
+    tail = ["-t", "{:.3f}".format(float(limit))] if limit and limit > 0 else []
+
+    head = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-nostats", "-progress", "pipe:1",
+            "-stats_period", STATS_PERIOD]
+
+    if out_format == "m4a":
+        # Audio saja: buang video kalau sumbernya video.
+        cmd = head + seek + ["-i", src, "-vn", "-map", "0:a:0"]
+        cmd += ["-movflags", "+faststart"] + a_opts + tail + [dst]
+        return _run_ffmpeg(cmd, duration, progress_cb, cancel) + (note,)
+
+    # MP4: video latar (hitam polos / gambar) + audio sumber.
+    in_args, vf_args, tune = _video_input_args(res, cover, duration=duration)
+    cmd = head + in_args + seek + ["-i", src, "-map", "0:v", "-map", "1:a"]
+    cmd += list(vf_args)
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest"]
+    cmd += tune
+    cmd += a_opts + tail + [dst]
+    return _run_ffmpeg(cmd, duration, progress_cb, cancel) + (note,)
+
+
 def convert_one(src, ffmpeg, res=DEFAULT_RES, out_dir=None, cover=None,
                 progress_cb: ProgressCb = None, cancel=None,
                 overwrite=True) -> Result:
@@ -519,40 +638,22 @@ def convert_one(src, ffmpeg, res=DEFAULT_RES, out_dir=None, cover=None,
         return Result(False, None, err, "")
 
     dst = os.path.join(out_dir, stem + ".mp4")
+    dst = _avoid_source(dst, src)
     if not overwrite:
         dst = unique_path(dst)
 
     duration = float(info.get("duration") or 0.0)
-    in_args, vf_args, tune = _video_input_args(res, cover, duration=duration)
-
-    build = in_args + ["-i", src, "-map", "0:v", "-map", "1:a"] + vf_args
-
-    # Audio: copy asli kalau AAC (kualitas 100%), re-encode kalau bukan
-    if info.get("codec") == "aac":
-        a_opts = ["-c:a", "copy"]
-        audio_note = "copy (asli)"
-    else:
-        a_opts = ["-c:a", "aac", "-b:a", "192k"]
-        audio_note = "aac 192k"
-
-    cmd = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
-           "-nostats", "-progress", "pipe:1",
-           "-stats_period", STATS_PERIOD] + build
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest"]
-    cmd += tune
-    cmd += a_opts
-    cmd += [dst]
-
-    rc, err_text = _run_ffmpeg(cmd, duration, progress_cb, cancel)
+    rc, err_text, note = _encode_one(
+        src, ffmpeg, info, dst, duration, out_format="mp4", res=res,
+        cover=cover, progress_cb=progress_cb, cancel=cancel)
 
     if rc == -2:
         _remove_quietly(dst)
-        return Result(False, None, "dibatalkan", audio_note)
+        return Result(False, None, "dibatalkan", note)
     if rc == 0 and os.path.isfile(dst):
         size_mb = os.path.getsize(dst) / (1024 * 1024)
-        return Result(True, dst, "{:.1f} MB".format(size_mb), audio_note)
-    return Result(False, None, _tail(err_text) or "ffmpeg gagal", audio_note)
+        return Result(True, dst, "{:.1f} MB".format(size_mb), note)
+    return Result(False, None, _tail(err_text) or "ffmpeg gagal", note)
 
 
 def _remove_quietly(path):
@@ -758,11 +859,292 @@ def stitch_audio(srcs, ffmpeg, out_dir=None, name=None, make_video=False,
             shutil.rmtree(workdir, ignore_errors=True)
 
 
+# ------------------------------------------------------- ekstrak & potong
+
+def extract_audio(src, ffmpeg, out_format="m4a", out_dir=None, name=None,
+                  res=DEFAULT_RES, cover=None, progress_cb: ProgressCb = None,
+                  cancel=None, overwrite=True) -> Result:
+    """
+    Ambil audio dari sebuah file (video atau audio) dan simpan sebagai file baru.
+
+    out_format:
+        "m4a" -> audio saja (.m4a). Kalau audio sumbernya AAC, di-COPY
+                 (kualitas 100% asli, prosesnya hampir instan).
+        "mp4" -> video MP4 siap YouTube (video hitam/cover + audio tadi).
+
+    `name` opsional untuk mengganti nama hasil (tanpa ekstensi).
+    """
+    if not os.path.isfile(src):
+        return Result(False, None, "bukan file: " + src, "")
+    if cover and not os.path.isfile(cover):
+        return Result(False, None, "file cover tidak ditemukan: " + cover, "")
+
+    if out_format not in ("m4a", "mp4"):
+        return Result(False, None, "format hasil tidak dikenal: " + str(out_format), "")
+
+    ffprobe = find_ffprobe(ffmpeg)
+    info = probe_media(src, ffprobe)
+    if not info:
+        return Result(False, None, "file tidak bisa dibaca: " + src, "")
+    if not info.get("has_audio"):
+        return Result(False, None,
+                      "tidak ada audio di file ini: " + os.path.basename(src), "")
+
+    if name:
+        stem = os.path.splitext(os.path.basename(name))[0].strip()
+    else:
+        stem = os.path.splitext(os.path.basename(src))[0]
+    if not stem:
+        stem = "hasil"
+
+    if not out_dir:
+        out_dir = os.path.dirname(os.path.abspath(src))
+    err = ensure_dir(out_dir)
+    if err:
+        return Result(False, None, err, "")
+
+    dst = os.path.join(out_dir, stem + "." + out_format)
+    dst = _avoid_source(dst, src)
+    if not overwrite:
+        dst = unique_path(dst)
+
+    duration = float(info.get("duration") or 0.0)
+    rc, err_text, note = _encode_one(
+        src, ffmpeg, info, dst, duration, out_format=out_format, res=res,
+        cover=cover, progress_cb=progress_cb, cancel=cancel)
+
+    if rc == -2:
+        _remove_quietly(dst)
+        return Result(False, None, "dibatalkan", note)
+    if rc == 0 and os.path.isfile(dst):
+        size_mb = os.path.getsize(dst) / (1024 * 1024)
+        return Result(True, dst, "{:.1f} MB".format(size_mb), note)
+    return Result(False, None, _tail(err_text) or "ffmpeg gagal", note)
+
+
+_TIME_TOKEN_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([hms])", re.IGNORECASE)
+
+
+def parse_time_spec(text):
+    """
+    Ubah teks waktu dari user jadi detik (float). None kalau tidak valid.
+
+    Bentuk yang diterima:
+        "90"            -> 90 detik
+        "45s"           -> 45 detik
+        "10m"           -> 600 detik
+        "1h"            -> 3600 detik
+        "1h30m"         -> 5400 detik
+        "1:30"          -> 90 detik  (menit:detik)
+        "01:02:03"      -> 3723 detik (jam:menit:detik)
+    """
+    if text is None:
+        return None
+    s = str(text).strip().lower().replace(" ", "")
+    if not s:
+        return None
+
+    # Format jam:menit:detik
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) > 3 or not all(parts):
+            return None
+        try:
+            nums = [float(p.replace(",", ".")) for p in parts]
+        except ValueError:
+            return None
+        if any(n < 0 for n in nums):
+            return None
+        total = 0.0
+        for n in nums:
+            total = total * 60.0 + n
+        return total if total > 0 else None
+
+    # Format bersufiks: 1h30m, 10m, 45s
+    tokens = _TIME_TOKEN_RE.findall(s)
+    if tokens:
+        leftover = _TIME_TOKEN_RE.sub("", s)
+        if leftover:                     # ada sisa yang tidak dikenali
+            return None
+        total = 0.0
+        for value, unit in tokens:
+            mult = {"h": 3600.0, "m": 60.0, "s": 1.0}[unit.lower()]
+            total += float(value.replace(",", ".")) * mult
+        return total if total > 0 else None
+
+    # Angka polos = detik
+    try:
+        value = float(s.replace(",", "."))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def plan_split(duration, every=None, parts=None):
+    """
+    Hitung pembagian file jadi beberapa potongan.
+
+    every : panjang tiap potongan dalam detik (potong berkala)
+    parts : jumlah potongan yang diinginkan (bagi rata)
+
+    Return list of (nomor, mulai_detik, panjang_detik). List kosong kalau
+    parameter tidak valid atau durasi tidak diketahui.
+    """
+    try:
+        duration = float(duration or 0.0)
+    except (TypeError, ValueError):
+        return []
+    if duration <= 0:
+        return []
+
+    if every:
+        try:
+            every = float(every)
+        except (TypeError, ValueError):
+            return []
+        if every < MIN_PART_SECONDS:
+            return []
+        count = int(math.ceil(duration / every - 1e-9))
+        plan = []
+        for i in range(count):
+            start = i * every
+            length = min(every, duration - start)
+            if length <= 1e-6:
+                break
+            plan.append((i + 1, round(start, 3), round(length, 3)))
+        return plan
+
+    if parts:
+        try:
+            parts = int(parts)
+        except (TypeError, ValueError):
+            return []
+        if parts < 1:
+            return []
+        if duration / parts < MIN_PART_SECONDS:
+            return []
+        seg = duration / parts
+        plan = []
+        for i in range(parts):
+            start = i * seg
+            # Potongan terakhir menyerap sisa pembulatan supaya total pas.
+            length = seg if i < parts - 1 else duration - start
+            plan.append((i + 1, round(start, 3), round(length, 3)))
+        return plan
+
+    return []
+
+
+def split_audio(src, ffmpeg, every=None, parts=None, out_format="m4a",
+                out_dir=None, name=None, res=DEFAULT_RES, cover=None,
+                progress_cb: ProgressCb = None, cancel=None) -> MultiResult:
+    """
+    Potong satu file jadi beberapa bagian.
+
+    every : panjang tiap bagian (detik)  — potong berkala
+    parts : jumlah bagian yang diinginkan — bagi rata
+
+    out_format: "m4a" (audio saja) atau "mp4" (siap YouTube).
+    Nama hasil: '<nama>-bagian-01.<ext>', dst. Tidak menimpa file lama.
+
+    progress_cb menerima rasio 0..1 untuk SELURUH proses (bukan per bagian).
+    """
+    if not os.path.isfile(src):
+        return MultiResult(False, [], "bukan file: " + src, "")
+    if cover and not os.path.isfile(cover):
+        return MultiResult(False, [], "file cover tidak ditemukan: " + cover, "")
+    if out_format not in ("m4a", "mp4"):
+        return MultiResult(False, [], "format hasil tidak dikenal: " + str(out_format), "")
+
+    ffprobe = find_ffprobe(ffmpeg)
+    info = probe_media(src, ffprobe)
+    if not info:
+        return MultiResult(False, [], "file tidak bisa dibaca: " + src, "")
+    if not info.get("has_audio"):
+        return MultiResult(False, [],
+                           "tidak ada audio di file ini: " + os.path.basename(src), "")
+
+    duration = float(info.get("duration") or 0.0)
+    plan = plan_split(duration, every=every, parts=parts)
+    if not plan:
+        if duration <= 0:
+            return MultiResult(False, [], "durasi file tidak terbaca", "")
+        return MultiResult(
+            False, [],
+            "parameter potong tidak valid (minimal {} detik per bagian)".format(
+                MIN_PART_SECONDS), "")
+
+    if name:
+        stem = os.path.splitext(os.path.basename(name))[0].strip()
+    else:
+        stem = os.path.splitext(os.path.basename(src))[0]
+    if not stem:
+        stem = "potongan"
+
+    if not out_dir:
+        out_dir = os.path.dirname(os.path.abspath(src))
+    err = ensure_dir(out_dir)
+    if err:
+        return MultiResult(False, [], err, "")
+
+    total_len = sum(length for _n, _s, length in plan) or 1.0
+    done_len = 0.0
+    outputs = []
+    errors = []
+    note = ""
+    cancelled = False
+
+    for number, start, length in plan:
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            break
+
+        dst = unique_path(os.path.join(
+            out_dir, "{} - bagian {:02d}.{}".format(stem, number, out_format)))
+
+        base_len = done_len
+
+        def _prog(ratio, base_len=base_len, length=length):
+            if progress_cb:
+                overall = (base_len + max(0.0, min(1.0, ratio)) * length) / total_len
+                progress_cb(max(0.0, min(1.0, overall)))
+
+        rc, err_text, note = _encode_one(
+            src, ffmpeg, info, dst, length, start=start, limit=length,
+            out_format=out_format, res=res, cover=cover,
+            progress_cb=_prog, cancel=cancel)
+
+        if rc == -2:
+            _remove_quietly(dst)
+            cancelled = True
+            break
+        if rc == 0 and os.path.isfile(dst):
+            outputs.append(dst)
+        else:
+            errors.append("bagian {}: {}".format(
+                number, _tail(err_text) or "ffmpeg gagal"))
+        done_len += length
+
+    if progress_cb and not cancelled and not errors:
+        progress_cb(1.0)
+
+    if cancelled:
+        return MultiResult(False, outputs, "dibatalkan", note)
+    if errors:
+        return MultiResult(False, outputs, "; ".join(errors), note)
+    if not outputs:
+        return MultiResult(False, [], "tidak ada bagian yang berhasil dibuat", note)
+
+    total_mb = sum(os.path.getsize(p) for p in outputs) / (1024 * 1024)
+    return MultiResult(True, outputs,
+                       "{} bagian, {:.1f} MB".format(len(outputs), total_mb), note)
+
+
 # ------------------------------------------------------------------ batch
 
-def collect_audio(paths, exts: Sequence[str] = AUDIO_EXTS):
+def collect_files(paths, exts: Sequence[str] = AUDIO_EXTS):
     """
-    Kumpulkan file audio dari argumen (file atau folder).
+    Kumpulkan file dengan ekstensi tertentu dari argumen (file atau folder).
 
     Folder dipindai satu level (tidak rekursif) dan diurutkan menurut nama,
     supaya urutan gabungan bisa diprediksi.
@@ -782,6 +1164,34 @@ def collect_audio(paths, exts: Sequence[str] = AUDIO_EXTS):
         else:
             skipped.append(p)
     return files, skipped
+
+
+def collect_audio(paths, exts: Sequence[str] = AUDIO_EXTS):
+    """Alias lama: kumpulkan file audio saja."""
+    return collect_files(paths, exts)
+
+
+def summarize_split(durations, every=None, parts=None):
+    """
+    Ringkasan hasil potong untuk ditampilkan di GUI.
+
+    `durations` adalah list durasi (detik) tiap file yang akan dipotong.
+    Return dict:
+        ok        : bool
+        total     : jumlah seluruh bagian
+        per_file  : list jumlah bagian per file
+        first     : list panjang tiap bagian untuk file pertama
+    """
+    per_file, first = [], []
+    for i, dur in enumerate(durations):
+        plan = plan_split(dur, every=every, parts=parts)
+        per_file.append(len(plan))
+        if i == 0:
+            first = [length for _n, _s, length in plan]
+    return {"ok": bool(per_file) and all(per_file),
+            "total": sum(per_file),
+            "per_file": per_file,
+            "first": first}
 
 
 def describe_inputs(files, ffmpeg):

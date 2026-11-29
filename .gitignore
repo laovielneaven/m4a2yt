@@ -12,3 +12,7 @@ dist/
 # artefak lokal (dependensi uji / file sementara)
 .pkgs/
 .tmp/
+
+# jangan abaikan file spec & aset milik repo
+!m4a2yt.spec
+!assets/

@@ -54,12 +54,39 @@ jobs:
       - name: Build EXE
         shell: pwsh
         run: |
+          # --windowed WAJIB: tanpa itu .exe membuka jendela terminal hitam.
+          # Tidak memakai --uac-admin: aplikasi berjalan sebagai user biasa,
+          # jadi tidak memicu prompt UAC saat dibuka.
           pyinstaller --onefile --windowed `
             --name m4a2yt `
+            --icon assets/app.ico `
+            --version-file version_info.txt `
             --collect-data customtkinter `
+            --add-data "assets;assets" `
             --add-binary "ffmpeg.exe;." `
             --add-binary "ffprobe.exe;." `
             m4a2yt_gui.py
+
+      - name: Verify EXE metadata (no UAC, version info present)
+        shell: pwsh
+        run: |
+          $exe = ".\dist\m4a2yt.exe"
+          if (-not (Test-Path $exe)) { throw "EXE tidak ada: $exe" }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $text = [Text.Encoding]::UTF8.GetString($bytes)
+          if ($text -match "requireAdministrator") {
+            throw "EXE meminta hak admin (UAC) — periksa manifest/--uac-admin"
+          }
+          if ($text -notmatch "asInvoker") {
+            throw "Manifest EXE tidak berisi asInvoker"
+          }
+          $info = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName : $($info.ProductName)"
+          Write-Host "FileVersion : $($info.FileVersion)"
+          if (-not $info.ProductName) {
+            throw "Version info kosong — --version-file gagal diterapkan"
+          }
+          Write-Host "Metadata EXE OK (tanpa UAC)."
 
       - name: Smoke test EXE (harus bisa start tanpa crash)
         shell: pwsh
@@ -67,13 +94,13 @@ jobs:
           # Jalankan .exe sebentar lalu hentikan; exit code 0 atau 1 (killed)
           # diterima selama tidak crash dengan kode error Python.
           $p = Start-Process -FilePath .\dist\m4a2yt.exe -PassThru
-          Start-Sleep -Seconds 6
+          Start-Sleep -Seconds 8
           if ($p.HasExited) {
             Write-Host "EXE keluar sendiri dengan kode $($p.ExitCode)"
             if ($p.ExitCode -ne 0) { exit 1 }
           } else {
             Stop-Process -Id $p.Id -Force
-            Write-Host "EXE berjalan normal."
+            Write-Host "EXE berjalan normal (tidak crash)."
           }
 
       - name: Upload EXE artifact

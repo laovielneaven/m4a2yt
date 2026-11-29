@@ -30,8 +30,10 @@ sys.path.insert(0, HERE)
 
 import core  # noqa: E402
 from test_core import make_audio, make_tempdir, _no_window  # noqa: E402
+from test_features import make_video as _make_video  # noqa: E402
 
 FFMPEG = core.find_ffmpeg()
+FFPROBE = core.find_ffprobe(FFMPEG)
 
 
 def _import_gui():
@@ -72,8 +74,12 @@ def _wait_done(app, timeout=180, sampler=None):
     return False
 
 
+def _probe(path):
+    return core.probe_media(path, FFPROBE)
+
+
 def _probe_duration(path):
-    return core.probe_media(path, core.find_ffprobe(FFMPEG)).get("duration")
+    return _probe(path).get("duration")
 
 
 class TestGuiConvert(unittest.TestCase):
@@ -100,6 +106,18 @@ class TestGuiConvert(unittest.TestCase):
         app.out_dir.set(self.out)
         app._toggle_out()
 
+        # Rekam semua nilai progres yang dikirim worker ke UI. Ini
+        # deterministik, tidak bergantung pada kecepatan encoding vs. polling.
+        emitted = []
+        real_put = app._q.put
+
+        def spy_put(item, *a, **kw):
+            if item and item[0] == "progress":
+                emitted.append(round(item[1], 4))
+            return real_put(item, *a, **kw)
+
+        app._q.put = spy_put
+
         samples = []
 
         def sample():
@@ -119,10 +137,17 @@ class TestGuiConvert(unittest.TestCase):
                             "hasil {} tidak ada".format(name))
 
         # Progres: harus ada nilai di antara 0 dan 1 (dulu lompat 0 -> 1)
-        middle = [v for v in samples if 0.0 < v < 1.0]
-        self.assertTrue(middle, "progres tidak bergerak bertahap: %r" % (samples,))
-        self.assertGreaterEqual(len(set(samples)), 4,
-                                "terlalu sedikit update progres: %r" % (samples,))
+        self.assertTrue(emitted, "tidak ada progres yang dilaporkan")
+        middle = [v for v in emitted if 0.0 < v < 1.0]
+        self.assertTrue(middle,
+                        "progres tidak bergerak bertahap: %r" % (emitted,))
+        self.assertGreaterEqual(len(set(emitted)), 4,
+                                "terlalu sedikit update progres: %r" % (emitted,))
+        self.assertEqual(emitted, sorted(emitted), "progres harus monoton naik")
+
+        # Bar benar-benar naik dan berakhir penuh.
+        self.assertGreater(max(samples), 0.0, "progress bar tidak bergerak")
+        self.assertAlmostEqual(app.progress.get(), 1.0, places=3)
 
         # UI pulih
         self.assertEqual(app.btn_go.cget("state"), "normal")
@@ -189,6 +214,148 @@ class TestGuiStitch(unittest.TestCase):
         app._on_mode(self.gui.MODE_STITCH)
         app.start()
         self.assertFalse(app._running, "gabung 1 file harus ditolak")
+
+
+class TestGuiExtract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not FFMPEG:
+            raise unittest.SkipTest("ffmpeg tidak ditemukan")
+        cls.gui = _import_gui()
+
+    def setUp(self):
+        self.tmp = make_tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.video = _make_video(os.path.join(self.tmp, "klip.mp4"), seconds=20)
+
+    def _prepare(self, app, fmt):
+        app.files.append(self.video)
+        app._on_mode(self.gui.MODE_EXTRACT)
+        app.fmt_extract.set(fmt)
+        app._refresh_options()
+        app.out_choice.set("custom")
+        app.out_dir.set(self.tmp)
+        app._toggle_out()
+
+    def test_extract_to_m4a(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app, "M4A")
+        self.assertEqual(app.btn_go.cget("text"), "Ekstrak Sekarang")
+        app.start()
+        self.assertTrue(_wait_done(app, timeout=120))
+
+        out = os.path.join(self.tmp, "klip.m4a")
+        self.assertTrue(os.path.isfile(out), "hasil ekstrak tidak ada")
+        info = _probe(out)
+        self.assertTrue(info["has_audio"])
+        self.assertFalse(info["has_video"])
+
+    def test_extract_to_mp4(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app, "MP4")
+        # Opsi resolusi/latar harus muncul untuk hasil video.
+        self.assertEqual(app.frame_extras.winfo_manager(), "grid")
+        app.start()
+        self.assertTrue(_wait_done(app, timeout=120))
+
+        out = os.path.join(self.tmp, "klip.mp4")
+        self.assertTrue(os.path.isfile(out))
+        info = _probe(out)
+        self.assertTrue(info["has_video"])
+        self.assertTrue(info["has_audio"])
+
+    def test_format_m4a_hides_video_options(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app, "M4A")
+        self.assertEqual(app.frame_extras.winfo_manager(), "",
+                         "opsi resolusi/latar tidak relevan untuk M4A")
+        self.assertEqual(app._active_format(), "m4a")
+
+
+class TestGuiSplit(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not FFMPEG:
+            raise unittest.SkipTest("ffmpeg tidak ditemukan")
+        cls.gui = _import_gui()
+
+    def setUp(self):
+        self.tmp = make_tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.src = make_audio(os.path.join(self.tmp, "rekaman.m4a"), seconds=120)
+
+    def _prepare(self, app, fmt="M4A"):
+        app.files.append(self.src)
+        app._on_mode(self.gui.MODE_SPLIT)
+        app.fmt_split.set(fmt)
+        app._refresh_options()
+        app.out_choice.set("custom")
+        app.out_dir.set(self.tmp)
+        app._toggle_out()
+
+    def test_split_by_parts(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app)
+        app.split_mode.set(self.gui.SPLIT_PARTS)
+        app._on_split_mode(self.gui.SPLIT_PARTS)
+        app.split_value.set("3")
+        app._update_split_preview()
+        app.start()
+        self.assertTrue(_wait_done(app, timeout=120))
+
+        made = [f for f in os.listdir(self.tmp) if "bagian" in f]
+        self.assertEqual(len(made), 3, made)
+
+    def test_split_by_duration_to_mp4(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app, "MP4")
+        app.split_mode.set(self.gui.SPLIT_EVERY)
+        app._on_split_mode(self.gui.SPLIT_EVERY)
+        app.split_value.set("1m")
+        app._update_split_preview()
+        app.start()
+        self.assertTrue(_wait_done(app, timeout=180))
+
+        made = [f for f in os.listdir(self.tmp) if "bagian" in f]
+        self.assertEqual(len(made), 2, made)
+        self.assertTrue(all(f.endswith(".mp4") for f in made), made)
+
+    def test_invalid_split_value_is_rejected(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app)
+        app.split_value.set("abc")
+        app.start()
+        self.assertFalse(app._running, "nilai potong tidak valid harus ditolak")
+
+    def test_preview_warns_when_file_shorter_than_chunk(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app)
+        # Isi metadata langsung: di test ini kita hanya menguji logika preview,
+        # bukan proses probe (yang berjalan asinkron).
+        app.meta[self.src] = {"duration": 120.0, "size": 1024}
+        app.split_value.set("60m")     # 2 menit < 60 menit -> 1 bagian
+        app._update_split_preview()
+        text = app.lbl_split_preview.cget("text").lower()
+        self.assertIn("tetap 1 file", text)
+
+    def test_preview_lists_parts(self):
+        app = _make_app(self.gui)
+        self.addCleanup(app.destroy)
+        self._prepare(app)
+        app.meta[self.src] = {"duration": 120.0, "size": 1024}
+        app.split_mode.set(self.gui.SPLIT_PARTS)
+        app._on_split_mode(self.gui.SPLIT_PARTS)
+        app.split_value.set("3")
+        app._update_split_preview()
+        text = app.lbl_split_preview.cget("text").lower()
+        self.assertIn("3 bagian", text)
 
 
 class TestGuiCancel(unittest.TestCase):
