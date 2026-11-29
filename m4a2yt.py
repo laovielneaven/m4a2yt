@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-m4a2yt (CLI) — ubah rekaman M4A jadi video MP4 untuk YouTube.
+m4a2yt (CLI) — ubah rekaman audio (M4A) jadi video MP4 untuk YouTube.
 
 YouTube menolak file audio-only. Script ini membungkus audio jadi MP4
 (layar hitam polos, resolusi kecil 240p) tanpa menurunkan kualitas audio.
@@ -18,11 +18,13 @@ Gabung beberapa rekaman jadi satu:
 Opsi:
     --stitch              gabung semua file jadi SATU file (urut sesuai argumen)
     --name NAMA           nama file hasil gabungan (tanpa ekstensi)
-    --mp4                 hasil gabungan langsung MP4 (default .m4a)
-    --res 640x360         ganti resolusi
-    --cover gambar.jpg    pakai gambar sebagai latar
-    --out D:\\\\hasil       folder output (default: sama dengan file input)
+    --mp4                 hasil gabungan langsung MP4 (default: audio saja)
+    --res 640x360         ganti resolusi video
+    --cover gambar.jpg    pakai gambar sebagai latar video
+    --out FOLDER          folder output (dibuat otomatis kalau belum ada)
 """
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -30,35 +32,51 @@ import sys
 
 import core
 
-
-def collect_files(paths):
-    """Kumpulkan file .m4a dari argumen (file atau folder), urut abjad per folder."""
-    files = []
-    for p in paths:
-        if os.path.isdir(p):
-            for f in sorted(os.listdir(p)):
-                if f.lower().endswith(".m4a"):
-                    files.append(os.path.join(p, f))
-        elif p.lower().endswith(".m4a"):
-            files.append(p)
-        else:
-            print("  [SKIP] bukan .m4a: " + p)
-    return files
+BAR_WIDTH = 30
 
 
-def main():
-    ap = argparse.ArgumentParser(description="M4A -> MP4 (YouTube-ready).")
-    ap.add_argument("paths", nargs="+", help="file .m4a atau folder berisi .m4a")
-    ap.add_argument("--res", default=core.DEFAULT_RES)
-    ap.add_argument("--cover", default=None)
-    ap.add_argument("--out", default=None, help="folder output (default: sama dgn input)")
+def _progress_printer(label=""):
+    """Buat callback progres satu baris yang ditimpa terus (hemat output)."""
+    state = {"bar": -1}
+
+    def _prog(ratio):
+        bar = int(max(0.0, min(1.0, ratio)) * BAR_WIDTH)
+        if bar == state["bar"]:
+            return
+        state["bar"] = bar
+        sys.stdout.write("\r  {}[{}{}] {:3.0f}%".format(
+            label, "#" * bar, "." * (BAR_WIDTH - bar), ratio * 100))
+        sys.stdout.flush()
+
+    return _prog
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        description="Audio (M4A) -> MP4 siap upload YouTube.",
+        epilog="Contoh: python m4a2yt.py --stitch --mp4 a.m4a b.m4a")
+    ap.add_argument("paths", nargs="+",
+                    help="file audio atau folder berisi file audio")
+    ap.add_argument("--res", default=core.DEFAULT_RES,
+                    help="resolusi video (default: {})".format(core.DEFAULT_RES))
+    ap.add_argument("--cover", default=None,
+                    help="gambar untuk latar video (default: hitam polos)")
+    ap.add_argument("--out", default=None,
+                    help="folder output (default: sama dengan file input)")
     ap.add_argument("--stitch", action="store_true",
                     help="gabung semua file jadi satu file")
     ap.add_argument("--name", default=None,
                     help="nama file hasil gabungan (tanpa ekstensi)")
     ap.add_argument("--mp4", action="store_true",
-                    help="hasil gabungan langsung MP4 (default .m4a)")
-    args = ap.parse_args()
+                    help="hasil gabungan langsung MP4 (default: audio saja)")
+    ap.add_argument("--version", action="version",
+                    version="m4a2yt " + core.__version__)
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
 
     ffmpeg = core.find_ffmpeg()
     if not ffmpeg:
@@ -66,16 +84,22 @@ def main():
         print("Unduh: " + core.FFMPEG_DOWNLOAD)
         print("Lalu taruh ffmpeg.exe di folder 'bin' sebelah script, "
               "atau tambahkan ke PATH.")
-        sys.exit(1)
+        return 1
 
     if args.cover and not os.path.isfile(args.cover):
         print("ERROR: file cover tidak ditemukan: " + args.cover)
-        sys.exit(1)
+        return 1
 
-    files = collect_files(args.paths)
+    if core.parse_res(args.res)[0] is None:
+        print("ERROR: --res tidak valid: {} (contoh: 640x360)".format(args.res))
+        return 1
+
+    files, skipped = core.collect_audio(args.paths)
+    for p in skipped:
+        print("  [SKIP] bukan file audio: " + p)
     if not files:
-        print("Tidak ada file .m4a ditemukan.")
-        sys.exit(1)
+        print("Tidak ada file audio ditemukan.")
+        return 1
 
     # ---------------------------------------------------------- mode gabung
     if args.stitch:
@@ -83,48 +107,38 @@ def main():
         for i, f in enumerate(files, 1):
             print("  {}. {}".format(i, os.path.basename(f)))
 
-        state = {"bar": -1}
-
-        def _prog(ratio):
-            # progres satu baris, ditimpa terus; hanya gambar ulang kalau berubah
-            bar = int(ratio * 30)
-            if bar == state["bar"]:
-                return
-            state["bar"] = bar
-            sys.stdout.write("\r  [{}{}] {:3.0f}%".format(
-                "#" * bar, "." * (30 - bar), ratio * 100))
-            sys.stdout.flush()
-
-        ok, dst, info, note = core.stitch_audio(
+        res = core.stitch_audio(
             files, ffmpeg, out_dir=args.out, name=args.name,
             make_video=args.mp4, res=args.res, cover=args.cover,
-            progress_cb=_prog)
+            progress_cb=_progress_printer())
         print()
-        if ok:
-            print("OK  -> {}  ({}, audio {})".format(dst, info, note))
-        else:
-            print("GAGAL: {}".format(info))
-            sys.exit(1)
-        return
+        if res.ok:
+            print("OK  -> {}  ({}, audio {})".format(res.dst, res.info, res.note))
+            return 0
+        print("GAGAL: {}".format(res.info))
+        return 1
 
     # ------------------------------------------------------- mode konversi
-    print("Menemukan {} file. Memproses (res {} , audio asli)...".format(
+    print("Memproses {} file (res {}, audio asli kalau AAC)...".format(
         len(files), args.res))
     gagal = 0
     for i, f in enumerate(files, 1):
-        ok, dst, info, note = core.convert_one(
-            f, ffmpeg, res=args.res, out_dir=args.out, cover=args.cover)
         print("[{}/{}] {}".format(i, len(files), os.path.basename(f)))
-        if ok:
-            print("     OK  -> {}  ({}, audio {})".format(dst, info, note))
+        res = core.convert_one(
+            f, ffmpeg, res=args.res, out_dir=args.out, cover=args.cover,
+            progress_cb=_progress_printer())
+        if res.ok:
+            print("\r     OK  -> {}  ({}, audio {})".format(
+                res.dst, res.info, res.note))
         else:
             gagal += 1
-            print("     GAGAL: {}".format(info))
+            print("\r     GAGAL: {}".format(res.info))
 
     print("Selesai. Hasil ada di: {}{}".format(
         args.out if args.out else "folder masing-masing input",
         "" if not gagal else "  ({} file gagal)".format(gagal)))
+    return 0 if not gagal else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

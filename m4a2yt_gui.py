@@ -1,33 +1,85 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-m4a2yt GUI (CustomTkinter dark mode) — bungkus M4A jadi MP4 untuk YouTube.
+m4a2yt GUI (CustomTkinter dark mode) — bungkus rekaman audio jadi MP4 YouTube.
 
 Dua mode:
-  - Konversi     : tiap file .m4a jadi satu .mp4 (layar hitam) siap upload
+  - Konversi     : tiap file audio jadi satu .mp4 (layar hitam) siap upload
   - Gabung Audio : beberapa rekaman digabung jadi SATU file (urut sesuai
-                   daftar, bisa diatur ▲▼), hasil .m4a atau langsung .mp4
+                   daftar, bisa diatur ▲▼), hasil audio saja atau langsung .mp4
 
 Butuh:  customtkinter  (pip install customtkinter)
 """
 
+from __future__ import annotations
+
 import os
 import queue
+import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 import core
 
-ACCENT = "#2ea043"        # hijau tombol convert
+# ------------------------------------------------------------------ tema
+ACCENT = "#2ea043"
 ACCENT_HOVER = "#3fb950"
 DANGER = "#f85149"
-MUTED = "#6e7681"
+DANGER_HOVER = "#ff6b64"
+MUTED = "#8b949e"
+TEXT = "#c9d1d9"
+PANEL = "#161b22"
+PANEL_DARK = "#11151c"
+BORDER = "#21262d"
+ROW = "#1b2029"
+ROW_HOVER = "#212734"
+BTN_NEUTRAL = "#2d333e"
+BTN_NEUTRAL_HOVER = "#3b4453"
+
+FONT = "Segoe UI"
 
 MODE_CONVERT = "Konversi"
 MODE_STITCH = "Gabung Audio"
+
+
+def _elide(text, limit):
+    """Potong teks panjang di tengah supaya tidak merusak layout.
+
+    'C:\\Users\\...\\rekaman-penting.m4a' -> 'C:\\Users\\...\\rekaman-penting.m4a'
+    """
+    text = str(text)
+    if limit <= 8 or len(text) <= limit:
+        return text
+    keep = limit - 3
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + "..." + text[-tail:]
+
+
+def open_in_explorer(path):
+    """Buka folder (atau sorot file) di file manager, tanpa jendela console."""
+    import subprocess
+    try:
+        if os.name == "nt":
+            # os.startfile membuka folder; untuk menyorot file pakai explorer.
+            # Semua lewat subprocess tanpa jendela supaya tidak ada console
+            # yang berkedip (sama seperti pemanggilan ffmpeg).
+            if os.path.isfile(path):
+                subprocess.Popen(["explorer", "/select,{}".format(path)],
+                                 **core._no_window_kwargs())
+            else:
+                subprocess.Popen(["explorer", path],
+                                 **core._no_window_kwargs())
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except Exception:
+        return False
 
 
 class M4a2YtApp(ctk.CTk):
@@ -36,146 +88,270 @@ class M4a2YtApp(ctk.CTk):
         ctk.set_default_color_theme("dark-blue")
         super().__init__()
 
-        self.title("m4a2yt — M4A ke YouTube")
-        self.geometry("760x740")
-        self.minsize(660, 620)
+        # Console kosong tidak perlu muncul saat .exe dijalankan (lihat core).
+        core.hide_own_console()
 
-        self.files = []          # list path (string), urutan = urutan gabung
+        self.title("m4a2yt — Rekaman M4A ke YouTube")
+        self.geometry("880x900")
+        self.minsize(760, 720)
+
+        self.files = []              # urutan = urutan gabung
+        self.meta = {}               # path -> {"duration": float, "size": int}
         self.out_choice = tk.StringVar(value="same")
         self.out_dir = tk.StringVar(value="")
         self.mode = tk.StringVar(value=MODE_CONVERT)
         self.stitch_name = tk.StringVar(value="")
         self.stitch_mp4 = tk.BooleanVar(value=True)
+        self.res_label = tk.StringVar(value=list(core.RES_CHOICES)[0])
+        self.cover_path = tk.StringVar(value="")
+
         self._q = queue.Queue()
         self._running = False
+        self._cancel = threading.Event()
         self._job_total = 1
         self._job_mode = MODE_CONVERT
+        self._last_out = None
+        self._closing = False
+        self._stage_text = "Siap."
 
         self._build_ui()
         self._on_mode(MODE_CONVERT)
         self._check_ffmpeg()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # Poller selalu jalan: metadata durasi yang selesai di-probe di latar
+        # belakang tetap ter-update walaupun belum ada proses konversi.
+        self.after(80, self._poll)
 
-    # ---------------------------------------------------------------- UI
+    # ------------------------------------------------------------------ UI
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1)   # baris file list membesar
+        self.grid_rowconfigure(3, weight=1, minsize=230)   # daftar file melar
 
-        # --- Header ---
+        # --- Header -----------------------------------------------------
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 6))
-        title = ctk.CTkLabel(
-            header, text="m4a2yt",
-            font=ctk.CTkFont(size=28, weight="bold"))
-        title.pack(anchor="w")
-        sub = ctk.CTkLabel(
-            header, text="Rekaman M4A  →  Video MP4 siap upload YouTube",
-            font=ctk.CTkFont(size=13), text_color="#8b949e")
-        sub.pack(anchor="w", pady=(2, 0))
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 4))
+        header.grid_columnconfigure(0, weight=1)
 
-        # --- Mode ---
+        title = ctk.CTkLabel(
+            header, text="m4a2yt", font=ctk.CTkFont(FONT, 26, "bold"),
+            anchor="w")
+        title.grid(row=0, column=0, sticky="w")
+
+        self.lbl_status = ctk.CTkLabel(
+            header, text="", font=ctk.CTkFont(FONT, 12),
+            text_color=MUTED, anchor="e")
+        self.lbl_status.grid(row=0, column=1, sticky="e")
+
+        sub = ctk.CTkLabel(
+            header, text="Rekaman audio  →  video MP4 siap upload YouTube",
+            font=ctk.CTkFont(FONT, 13), text_color=MUTED, anchor="w")
+        sub.grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        # --- Mode -------------------------------------------------------
         self.seg = ctk.CTkSegmentedButton(
             self, values=[MODE_CONVERT, MODE_STITCH], variable=self.mode,
-            command=self._on_mode, height=34,
-            font=ctk.CTkFont(size=13, weight="bold"))
-        self.seg.grid(row=1, column=0, sticky="ew", padx=24, pady=(2, 6))
+            command=self._on_mode, height=36,
+            font=ctk.CTkFont(FONT, 13, "bold"))
+        self.seg.grid(row=1, column=0, sticky="ew", padx=24, pady=(10, 8))
 
-        # --- Opsi gabung (hanya tampil di mode Gabung Audio) ---
-        self.frame_stitch = ctk.CTkFrame(self, corner_radius=12)
-        self.frame_stitch.grid(row=2, column=0, sticky="ew", padx=24, pady=(2, 6))
+        # --- Opsi gabung (hanya di mode Gabung Audio) --------------------
+        self.frame_stitch = ctk.CTkFrame(self, corner_radius=12,
+                                         fg_color=PANEL, border_width=1,
+                                         border_color=BORDER)
+        self.frame_stitch.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 8))
         self.frame_stitch.grid_columnconfigure(1, weight=1)
 
         lbl_name = ctk.CTkLabel(
             self.frame_stitch, text="Nama hasil",
-            font=ctk.CTkFont(size=13, weight="bold"))
-        lbl_name.grid(row=0, column=0, sticky="w", padx=(12, 8), pady=(10, 4))
+            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w")
+        lbl_name.grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(12, 4))
 
         self.ent_name = ctk.CTkEntry(
-            self.frame_stitch, textvariable=self.stitch_name,
-            placeholder_text="gabungan (kosongkan untuk nama default)")
-        self.ent_name.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=(10, 4))
+            self.frame_stitch, textvariable=self.stitch_name, height=32,
+            placeholder_text="gabungan  (kosongkan untuk nama default)")
+        self.ent_name.grid(row=0, column=1, columnspan=2, sticky="ew",
+                           padx=(0, 14), pady=(12, 4))
 
         self.chk_mp4 = ctk.CTkCheckBox(
             self.frame_stitch,
             text="Langsung jadikan MP4 (siap upload YouTube)",
             variable=self.stitch_mp4, checkbox_width=20, checkbox_height=20,
-            font=ctk.CTkFont(size=12))
-        self.chk_mp4.grid(row=1, column=0, columnspan=2, sticky="w",
-                          padx=12, pady=(0, 10))
+            font=ctk.CTkFont(FONT, 12))
+        self.chk_mp4.grid(row=1, column=0, columnspan=3, sticky="w",
+                          padx=14, pady=(2, 12))
 
-        # --- File list ---
-        frame_files = ctk.CTkFrame(self, corner_radius=12)
-        frame_files.grid(row=3, column=0, sticky="nsew", padx=24, pady=6)
+        # --- Daftar file ------------------------------------------------
+        frame_files = ctk.CTkFrame(self, corner_radius=12, fg_color=PANEL,
+                                   border_width=1, border_color=BORDER)
+        frame_files.grid(row=3, column=0, sticky="nsew", padx=24, pady=(0, 8))
         frame_files.grid_columnconfigure(0, weight=1)
-        frame_files.grid_rowconfigure(1, weight=1)
+        frame_files.grid_rowconfigure(2, weight=1)
 
         top_files = ctk.CTkFrame(frame_files, fg_color="transparent")
-        top_files.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        top_files.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 2))
+        top_files.grid_columnconfigure(0, weight=1)
+
         self.lbl_files = ctk.CTkLabel(
-            top_files, text="File Audio (.m4a)",
-            font=ctk.CTkFont(size=14, weight="bold"))
-        self.lbl_files.pack(side="left")
+            top_files, text="File audio", font=ctk.CTkFont(FONT, 14, "bold"),
+            anchor="w")
+        self.lbl_files.grid(row=0, column=0, sticky="w")
+
+        self.btn_clear = ctk.CTkButton(
+            top_files, text="Kosongkan", width=96, height=30,
+            fg_color="transparent", hover_color=BTN_NEUTRAL,
+            text_color=MUTED, border_width=1, border_color=BORDER,
+            command=self.clear_files)
+        self.btn_clear.grid(row=0, column=1, padx=(0, 8))
+
         self.btn_add = ctk.CTkButton(
             top_files, text="+  Tambah File", width=140, height=30,
-            command=self.pick_files)
-        self.btn_add.pack(side="right")
+            font=ctk.CTkFont(FONT, 12, "bold"), command=self.pick_files)
+        self.btn_add.grid(row=0, column=2, sticky="e")
 
-        self.scroll = ctk.CTkScrollableFrame(frame_files, corner_radius=8,
-                                             fg_color="#11151c")
-        self.scroll.grid(row=1, column=0, sticky="nsew", padx=12, pady=8)
+        self.lbl_summary = ctk.CTkLabel(
+            frame_files, text="", font=ctk.CTkFont(FONT, 11),
+            text_color=MUTED, anchor="w")
+        self.lbl_summary.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 4))
+
+        self.scroll = ctk.CTkScrollableFrame(
+            frame_files, corner_radius=8, fg_color=PANEL_DARK)
+        self.scroll.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 14))
         self.scroll.grid_columnconfigure(0, weight=1)
 
         self.lbl_empty = None
 
-        # --- Lokasi simpan ---
-        frame_out = ctk.CTkFrame(self, corner_radius=12)
-        frame_out.grid(row=4, column=0, sticky="ew", padx=24, pady=6)
+        # --- Opsi keluaran (satu panel: lokasi + resolusi + latar) ------
+        frame_out = ctk.CTkFrame(self, corner_radius=12, fg_color=PANEL,
+                                 border_width=1, border_color=BORDER)
+        frame_out.grid(row=4, column=0, sticky="ew", padx=24, pady=(0, 8))
+        frame_out.grid_columnconfigure(0, weight=1)
+
         lbl_out = ctk.CTkLabel(
-            frame_out, text="Lokasi Simpan",
-            font=ctk.CTkFont(size=14, weight="bold"))
-        lbl_out.grid(row=0, column=0, columnspan=3, sticky="w",
-                     padx=12, pady=(10, 2))
+            frame_out, text="Hasil", font=ctk.CTkFont(FONT, 14, "bold"),
+            anchor="w")
+        lbl_out.grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+
+        dest = ctk.CTkFrame(frame_out, fg_color="transparent")
+        dest.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 2))
+        dest.grid_columnconfigure(1, weight=1)
 
         self.rb_same = ctk.CTkRadioButton(
-            frame_out, text="Folder yang sama dengan file input (default)",
-            variable=self.out_choice, value="same", command=self._toggle_out)
-        self.rb_same.grid(row=1, column=0, columnspan=3, sticky="w",
-                          padx=12, pady=(2, 2))
+            dest, text="Folder yang sama dengan file input",
+            variable=self.out_choice, value="same",
+            font=ctk.CTkFont(FONT, 12), command=self._toggle_out)
+        self.rb_same.grid(row=0, column=0, columnspan=3, sticky="w",
+                          pady=(2, 4))
 
         self.rb_custom = ctk.CTkRadioButton(
-            frame_out, text="Folder lain:", variable=self.out_choice,
-            value="custom", command=self._toggle_out)
-        self.rb_custom.grid(row=2, column=0, sticky="w", padx=12, pady=(2, 6))
+            dest, text="Folder lain", variable=self.out_choice,
+            value="custom", font=ctk.CTkFont(FONT, 12),
+            command=self._toggle_out)
+        self.rb_custom.grid(row=1, column=0, sticky="w", pady=(2, 4))
 
         self.ent_out = ctk.CTkEntry(
-            frame_out, textvariable=self.out_dir, state="disabled",
+            dest, textvariable=self.out_dir, state="disabled", height=30,
             placeholder_text="Pilih folder tujuan...")
-        self.ent_out.grid(row=2, column=1, sticky="ew", padx=(2, 8), pady=(2, 6))
-        frame_out.grid_columnconfigure(1, weight=1)
+        self.ent_out.grid(row=1, column=1, sticky="ew", padx=(2, 8), pady=(2, 4))
+
         self.btn_browse = ctk.CTkButton(
-            frame_out, text="Browse", width=90, height=30,
+            dest, text="Pilih", width=72, height=30,
+            fg_color=BTN_NEUTRAL, hover_color=BTN_NEUTRAL_HOVER,
             command=self.pick_outdir, state="disabled")
-        self.btn_browse.grid(row=2, column=2, sticky="e", padx=(0, 12), pady=(2, 6))
+        self.btn_browse.grid(row=1, column=2, sticky="e", padx=(0, 6),
+                             pady=(2, 4))
 
-        # --- Tombol aksi + progress ---
+        self.btn_open_out = ctk.CTkButton(
+            dest, text="Buka", width=72, height=30,
+            fg_color="transparent", hover_color=BTN_NEUTRAL,
+            text_color=MUTED, border_width=1, border_color=BORDER,
+            command=self._open_output, state="disabled")
+        self.btn_open_out.grid(row=1, column=3, sticky="e", pady=(2, 4))
+
+        extras = ctk.CTkFrame(frame_out, fg_color="transparent")
+        extras.grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 12))
+        extras.grid_columnconfigure(3, weight=1)
+
+        lbl_res = ctk.CTkLabel(
+            extras, text="Resolusi", font=ctk.CTkFont(FONT, 12, "bold"),
+            anchor="w")
+        lbl_res.grid(row=0, column=0, sticky="w", padx=(0, 8))
+
+        self.opt_res = ctk.CTkOptionMenu(
+            extras, values=list(core.RES_CHOICES), variable=self.res_label,
+            width=168, height=30, font=ctk.CTkFont(FONT, 12),
+            fg_color=BTN_NEUTRAL, button_color=BTN_NEUTRAL_HOVER,
+            button_hover_color="#4b5563")
+        self.opt_res.grid(row=0, column=1, sticky="w")
+
+        lbl_cover = ctk.CTkLabel(
+            extras, text="Latar", font=ctk.CTkFont(FONT, 12, "bold"),
+            anchor="w")
+        lbl_cover.grid(row=0, column=2, sticky="w", padx=(18, 8))
+
+        self.ent_cover = ctk.CTkEntry(
+            extras, textvariable=self.cover_path, height=30,
+            placeholder_text="hitam polos (default) — atau pilih gambar")
+        self.ent_cover.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+
+        self.btn_cover = ctk.CTkButton(
+            extras, text="Pilih", width=64, height=30,
+            fg_color=BTN_NEUTRAL, hover_color=BTN_NEUTRAL_HOVER,
+            command=self.pick_cover)
+        self.btn_cover.grid(row=0, column=4, sticky="e", padx=(0, 6))
+
+        self.btn_cover_clear = ctk.CTkButton(
+            extras, text="✕", width=30, height=30, fg_color="transparent",
+            hover_color=BTN_NEUTRAL, text_color=MUTED,
+            command=lambda: self.cover_path.set(""))
+        self.btn_cover_clear.grid(row=0, column=5, sticky="e")
+
+        # --- Aksi + progres --------------------------------------------
+        action = ctk.CTkFrame(self, fg_color="transparent")
+        action.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 4))
+        action.grid_columnconfigure(0, weight=1)
+
         self.btn_go = ctk.CTkButton(
-            self, text="Convert", height=44,
-            font=ctk.CTkFont(size=15, weight="bold"),
+            action, text="Convert", height=46,
+            font=ctk.CTkFont(FONT, 15, "bold"),
             fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            text_color="#ffffff",
+            # Saat disabled CTkButton memakai text_color_disabled; tanpa ini
+            # tulisan "Memproses..." jadi pudar dan sulit dibaca.
+            text_color_disabled="#ffffff",
             command=self.start)
-        self.btn_go.grid(row=5, column=0, sticky="ew", padx=24, pady=(6, 4))
+        self.btn_go.grid(row=0, column=0, sticky="ew")
 
-        self.progress = ctk.CTkProgressBar(self, mode="determinate", height=8)
+        self.btn_cancel = ctk.CTkButton(
+            action, text="Batal", width=110, height=46,
+            font=ctk.CTkFont(FONT, 13, "bold"),
+            fg_color=BTN_NEUTRAL, hover_color=DANGER_HOVER,
+            command=self.cancel, state="disabled")
+        self.btn_cancel.grid(row=0, column=1, sticky="e", padx=(10, 0))
+
+        self.progress = ctk.CTkProgressBar(self, mode="determinate", height=8,
+                                           corner_radius=4)
         self.progress.grid(row=6, column=0, sticky="ew", padx=24, pady=(2, 4))
         self.progress.set(0)
 
-        # --- Log ---
-        self.txt = ctk.CTkTextbox(self, height=110, corner_radius=12,
-                                  wrap="word", fg_color="#11151c",
-                                  border_width=1, border_color="#21262d")
-        self.txt.grid(row=7, column=0, sticky="ew", padx=24, pady=(4, 18))
+        self.lbl_progress = ctk.CTkLabel(
+            self, text="Siap.", font=ctk.CTkFont(FONT, 11), text_color=MUTED,
+            anchor="w")
+        self.lbl_progress.grid(row=7, column=0, sticky="ew", padx=24,
+                               pady=(0, 6))
+
+        # --- Log --------------------------------------------------------
+        self.txt = ctk.CTkTextbox(self, height=104, corner_radius=12,
+                                  wrap="word", fg_color=PANEL_DARK,
+                                  border_width=1, border_color=BORDER,
+                                  font=ctk.CTkFont(FONT, 12))
+        self.txt.grid(row=8, column=0, sticky="ew", padx=24, pady=(0, 18))
+        self.txt.tag_config("ok", foreground=ACCENT)
+        self.txt.tag_config("err", foreground=DANGER)
+        self.txt.tag_config("warn", foreground="#d29922")
+        self.txt.tag_config("default", foreground=TEXT)
         self.txt.configure(state="disabled")
 
-    # ------------------------------------------------------------- mode
+    # --------------------------------------------------------------- mode
     def _on_mode(self, value=None):
         """Pindah mode Konversi <-> Gabung Audio; atur widget yang terlihat."""
         mode = value or self.mode.get()
@@ -183,11 +359,16 @@ class M4a2YtApp(ctk.CTk):
         if mode == MODE_STITCH:
             self.frame_stitch.grid()
             self.btn_go.configure(text="Gabung Jadi Satu")
-            self.lbl_files.configure(text="File Audio (.m4a) — urutan = urutan gabung")
+            self.lbl_files.configure(
+                text="File audio — urutan daftar = urutan hasil gabungan")
+            self.rb_same.configure(
+                text="Folder yang sama dengan file pertama")
         else:
             self.frame_stitch.grid_remove()
             self.btn_go.configure(text="Convert")
-            self.lbl_files.configure(text="File Audio (.m4a)")
+            self.lbl_files.configure(text="File audio")
+            self.rb_same.configure(
+                text="Folder yang sama dengan file input")
         self._render_files()
 
     def _toggle_out(self):
@@ -195,76 +376,42 @@ class M4a2YtApp(ctk.CTk):
         state = "normal" if on else "disabled"
         self.ent_out.configure(state=state)
         self.btn_browse.configure(state=state)
+        if not on:
+            self.out_dir.set("")
 
-    # ------------------------------------------------------------- aksi
+    # -------------------------------------------------------------- aksi
     def pick_files(self):
         paths = filedialog.askopenfilenames(
-            title="Pilih file M4A",
-            filetypes=[("File audio M4A", "*.m4a"), ("Semua file", "*.*")])
-        for p in paths:
-            if p not in self.files:
-                self.files.append(p)
+            title="Pilih file audio",
+            filetypes=[("File audio", "*.m4a *.m4b *.mp3 *.wav *.aac *.flac "
+                                     "*.ogg *.opus *.wma *.aiff"),
+                       ("Rekaman M4A", "*.m4a"),
+                       ("Semua file", "*.*")])
+        added = [p for p in paths if p not in self.files]
+        self.files.extend(added)
         self._render_files()
+        if added:
+            self._probe_async(added)
 
-    def _render_files(self):
-        for w in self.scroll.winfo_children():
-            w.destroy()
-        if not self.files:
-            self.lbl_empty = ctk.CTkLabel(
-                self.scroll, text="Belum ada file.\nKlik \u201c+ Tambah File\u201d "
-                                   "untuk memilih rekaman.",
-                font=ctk.CTkFont(size=13), text_color=MUTED,
-                justify="center", anchor="center")
-            self.lbl_empty.grid(row=0, column=0, sticky="ew", pady=36)
+    def pick_cover(self):
+        p = filedialog.askopenfilename(
+            title="Pilih gambar latar",
+            filetypes=[("Gambar", "*.jpg *.jpeg *.png *.bmp *.webp"),
+                       ("Semua file", "*.*")])
+        if p:
+            self.cover_path.set(p)
+
+    def pick_outdir(self):
+        d = filedialog.askdirectory(title="Pilih folder tujuan")
+        if d:
+            self.out_dir.set(d)
+
+    def clear_files(self):
+        if self._running:
             return
-
-        stitch = self.mode.get() == MODE_STITCH
-        for i, p in enumerate(self.files):
-            row = ctk.CTkFrame(self.scroll, corner_radius=8,
-                               fg_color="#1b2029")
-            row.grid(row=i, column=0, sticky="ew", pady=3)
-            row.grid_columnconfigure(1, weight=1)
-
-            col = 0
-            if stitch:
-                # nomor urut + tombol geser (urutan menentukan hasil gabung)
-                num = ctk.CTkLabel(
-                    row, text="{}. ".format(i + 1),
-                    font=ctk.CTkFont(size=13, weight="bold"),
-                    text_color=ACCENT, width=26, anchor="w")
-                num.grid(row=0, column=col, rowspan=2, padx=(10, 0), pady=8)
-                col += 1
-
-                up = ctk.CTkButton(
-                    row, text="▲", width=28, height=28, fg_color="#2d333e",
-                    hover_color="#3b4453",
-                    command=lambda path=p: self._move(path, -1))
-                up.grid(row=0, column=col, rowspan=2, padx=(2, 2), pady=8)
-                col += 1
-
-                down = ctk.CTkButton(
-                    row, text="▼", width=28, height=28, fg_color="#2d333e",
-                    hover_color="#3b4453",
-                    command=lambda path=p: self._move(path, 1))
-                down.grid(row=0, column=col, rowspan=2, padx=(0, 8), pady=8)
-                col += 1
-
-            name = os.path.basename(p)
-            d = os.path.dirname(p)
-            txt = ctk.CTkLabel(
-                row, text=name, font=ctk.CTkFont(size=13, weight="bold"),
-                anchor="w", justify="left")
-            txt.grid(row=0, column=col, sticky="w", padx=(2, 8), pady=(8, 0))
-            sub = ctk.CTkLabel(
-                row, text=d, font=ctk.CTkFont(size=11),
-                text_color=MUTED, anchor="w", justify="left")
-            sub.grid(row=1, column=col, sticky="w", padx=(2, 8), pady=(0, 8))
-
-            remove = ctk.CTkButton(
-                row, text="✕", width=30, height=30, fg_color="transparent",
-                hover_color="#2d333e", text_color=DANGER,
-                command=lambda path=p: self._remove_file(path))
-            remove.grid(row=0, column=col + 1, rowspan=2, padx=(0, 8), pady=8)
+        self.files.clear()
+        self.meta.clear()
+        self._render_files()
 
     def _move(self, path, delta):
         """Geser file naik/turun di daftar (ubah urutan gabung)."""
@@ -278,46 +425,171 @@ class M4a2YtApp(ctk.CTk):
             self._render_files()
 
     def _remove_file(self, path):
+        if self._running:
+            return
         if path in self.files:
             self.files.remove(path)
+        self.meta.pop(path, None)
         self._render_files()
 
-    def clear_files(self):
-        self.files.clear()
-        self._render_files()
+    def _open_output(self):
+        target = self._last_out or (self.out_dir.get().strip() or None)
+        if not target:
+            if self.files:
+                target = os.path.dirname(self.files[0])
+        if target and os.path.exists(target):
+            open_in_explorer(target)
 
-    def pick_outdir(self):
-        d = filedialog.askdirectory(title="Pilih folder tujuan")
-        if d:
-            self.out_dir.set(d)
+    # -------------------------------------------------------- daftar file
+    def _probe_async(self, paths):
+        """Isi durasi/ukuran di latar belakang supaya UI tidak membeku."""
+        ffmpeg = core.find_ffmpeg()
+        ffprobe = core.find_ffprobe(ffmpeg)
 
-    def _log(self, msg, color=None):
+        def work():
+            for p in paths:
+                try:
+                    info = core.probe_media(p, ffprobe)
+                    size = os.path.getsize(p)
+                    self.meta[p] = {"duration": info.get("duration") or 0.0,
+                                    "size": size}
+                except OSError:
+                    pass
+            self._q.put(("meta", None, None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render_files(self):
+        for w in self.scroll.winfo_children():
+            w.destroy()
+        self._update_summary()
+
+        if not self.files:
+            self.lbl_empty = ctk.CTkLabel(
+                self.scroll,
+                text="Belum ada file.\nKlik \u201c+ Tambah File\u201d untuk "
+                     "memilih rekaman.",
+                font=ctk.CTkFont(FONT, 13), text_color=MUTED,
+                justify="center", anchor="center")
+            self.lbl_empty.grid(row=0, column=0, sticky="ew", pady=44)
+            return
+
+        stitch = self.mode.get() == MODE_STITCH
+        last = len(self.files) - 1
+        for i, p in enumerate(self.files):
+            self._build_row(i, p, stitch, first=(i == 0), last=(i == last))
+
+    def _build_row(self, i, path, stitch, first, last):
+        # Tinggi tetap + propagate dimatikan: baris tetap rapi walau mode
+        # berganti (dulu tinggi baris beda-beda sehingga teks terpotong).
+        row = ctk.CTkFrame(self.scroll, corner_radius=8, fg_color=ROW,
+                           height=58)
+        row.grid(row=i, column=0, sticky="ew", pady=3, padx=1)
+        row.grid_propagate(False)
+
+        info = self.meta.get(path) or {}
+        dur = info.get("duration") or 0.0
+        size = info.get("size") or 0
+
+        col = 0
+        if stitch:
+            num = ctk.CTkLabel(
+                row, text=str(i + 1), width=22,
+                font=ctk.CTkFont(FONT, 13, "bold"), text_color=ACCENT,
+                anchor="center")
+            num.grid(row=0, column=col, rowspan=2, padx=(10, 4), pady=6)
+            col += 1
+
+            up = ctk.CTkButton(
+                row, text="▲", width=24, height=24, fg_color=BTN_NEUTRAL,
+                hover_color=BTN_NEUTRAL_HOVER, font=ctk.CTkFont(FONT, 9),
+                state="disabled" if first else "normal",
+                command=lambda p=path: self._move(p, -1))
+            up.grid(row=0, column=col, rowspan=2, padx=(0, 2), pady=6)
+            col += 1
+
+            down = ctk.CTkButton(
+                row, text="▼", width=24, height=24, fg_color=BTN_NEUTRAL,
+                hover_color=BTN_NEUTRAL_HOVER, font=ctk.CTkFont(FONT, 9),
+                state="disabled" if last else "normal",
+                command=lambda p=path: self._move(p, 1))
+            down.grid(row=0, column=col, rowspan=2, padx=(0, 8), pady=6)
+            col += 1
+
+        name = os.path.basename(path)
+        name_lbl = ctk.CTkLabel(
+            row, text=_elide(name, 44), font=ctk.CTkFont(FONT, 13, "bold"),
+            anchor="w", justify="left")
+        name_lbl.grid(row=0, column=col, sticky="ew", padx=(2, 8),
+                      pady=(9, 0))
+
+        bits = []
+        if dur:
+            bits.append(core.human_duration(dur))
+        if size:
+            bits.append("{:.1f} MB".format(size / (1024 * 1024)))
+        bits.append(os.path.dirname(path))
+        sub_lbl = ctk.CTkLabel(
+            row, text=_elide("  ·  ".join(bits), 86),
+            font=ctk.CTkFont(FONT, 11), text_color=MUTED,
+            anchor="w", justify="left")
+        sub_lbl.grid(row=1, column=col, sticky="ew", padx=(2, 8),
+                     pady=(0, 9))
+
+        row.grid_columnconfigure(col, weight=1)
+
+        remove = ctk.CTkButton(
+            row, text="✕", width=28, height=28, fg_color="transparent",
+            hover_color=BTN_NEUTRAL, text_color=DANGER,
+            font=ctk.CTkFont(FONT, 12),
+            command=lambda p=path: self._remove_file(p))
+        remove.grid(row=0, column=col + 1, rowspan=2, padx=(0, 8), pady=6)
+
+    def _update_summary(self):
+        if not self.files:
+            self.lbl_summary.configure(text="")
+            return
+        total_dur = sum((self.meta.get(p) or {}).get("duration") or 0.0
+                        for p in self.files)
+        total_size = sum((self.meta.get(p) or {}).get("size") or 0
+                         for p in self.files)
+        parts = ["{} file".format(len(self.files))]
+        if total_dur:
+            parts.append("total " + core.human_duration(total_dur))
+        if total_size:
+            parts.append("{:.1f} MB".format(total_size / (1024 * 1024)))
+        self.lbl_summary.configure(text="  ·  ".join(parts))
+
+    # ---------------------------------------------------------------- log
+    def _log(self, msg, color="default"):
         self.txt.configure(state="normal")
-        tag = color if color else "default"
-        self.txt.tag_config("ok", foreground=ACCENT)
-        self.txt.tag_config("err", foreground=DANGER)
-        self.txt.tag_config("default", foreground="#c9d1d9")
-        self.txt.insert("end", msg + "\n", tag)
+        self.txt.insert("end", msg + "\n", color)
         self.txt.see("end")
         self.txt.configure(state="disabled")
 
     def _check_ffmpeg(self):
-        if not core.find_ffmpeg():
-            self._log("⚠ ffmpeg tidak ditemukan. " + core.FFMPEG_DOWNLOAD, "err")
+        ffmpeg = core.find_ffmpeg()
+        if ffmpeg:
+            self.lbl_status.configure(text="ffmpeg siap", text_color=ACCENT)
+        else:
+            self.lbl_status.configure(text="ffmpeg tidak ditemukan",
+                                      text_color=DANGER)
+            self._log("⚠ ffmpeg tidak ditemukan.", "err")
+            self._log("Unduh: " + core.FFMPEG_DOWNLOAD, "default")
+            self._log("Taruh ffmpeg.exe di folder 'bin' sebelah aplikasi, "
+                      "atau tambahkan ke PATH.", "default")
 
-    # ------------------------------------------------------- proses
+    # -------------------------------------------------------------- proses
     def start(self):
         if self._running:
             return
         if not self.files:
-            self._log("Belum ada file. Klik \u201c+ Tambah File\u201d dulu.", "err")
+            self._log("Belum ada file. Klik \u201c+ Tambah File\u201d dulu.",
+                      "err")
             return
         ffmpeg = core.find_ffmpeg()
         if not ffmpeg:
-            self._log("ffmpeg tidak ditemukan — baca README.md.", "err")
-            return
-        if self.out_choice.get() == "custom" and not self.out_dir.get().strip():
-            self._log("Pilih folder tujuan dulu.", "err")
+            self._log("ffmpeg tidak ditemukan — lihat README.md.", "err")
             return
 
         stitch = self.mode.get() == MODE_STITCH
@@ -326,102 +598,234 @@ class M4a2YtApp(ctk.CTk):
                       "atau pakai mode Konversi.", "err")
             return
 
-        out_dir = (self.out_dir.get().strip()
-                   if self.out_choice.get() == "custom" else None)
+        if self.out_choice.get() == "custom":
+            out_dir = self.out_dir.get().strip()
+            if not out_dir:
+                self._log("Pilih folder tujuan dulu.", "err")
+                return
+            # Folder tujuan dibuat kalau belum ada (dulu ffmpeg langsung gagal
+            # dengan 'No such file or directory').
+            err = core.ensure_dir(out_dir)
+            if err:
+                self._log(err, "err")
+                return
+        else:
+            out_dir = None
+
+        cover = self.cover_path.get().strip() or None
+        if cover and not os.path.isfile(cover):
+            self._log("File gambar latar tidak ditemukan: " + cover, "err")
+            return
+
+        # Snapshot: user tidak bisa mengubah daftar selama proses berjalan,
+        # tapi snapshot tetap membuat worker kebal terhadap perubahan.
+        files = list(self.files)
 
         self._running = True
+        self._cancel.clear()
         self._job_mode = self.mode.get()
-        self._job_total = 1 if stitch else len(self.files)
-        self.btn_go.configure(state="disabled", text="Memproses...")
+        self._job_total = 1 if stitch else len(files)
+        self._last_out = out_dir
+
+        self.btn_go.configure(state="disabled", text="Memproses...",
+                              fg_color="#238636", text_color="#ffffff")
+        self.btn_cancel.configure(state="normal")
         self.seg.configure(state="disabled")
+        self.btn_add.configure(state="disabled")
+        self.btn_clear.configure(state="disabled")
         self.txt.configure(state="normal")
         self.txt.delete("1.0", "end")
         self.txt.configure(state="disabled")
         self.progress.set(0)
+        self.lbl_progress.configure(text="Menyiapkan...", text_color=MUTED)
+
+        res = core.RES_CHOICES.get(self.res_label.get(), core.DEFAULT_RES)
 
         if stitch:
             target = self._worker_stitch
-            args = (ffmpeg, out_dir, self.stitch_name.get().strip(),
-                    bool(self.stitch_mp4.get()))
+            args = (files, ffmpeg, out_dir, self.stitch_name.get().strip(),
+                    bool(self.stitch_mp4.get()), res, cover)
         else:
             target = self._worker_convert
-            args = (ffmpeg, out_dir)
+            args = (files, ffmpeg, out_dir, res, cover)
 
-        t = threading.Thread(target=target, args=args, daemon=True)
-        t.start()
-        self.after(100, self._poll)
+        threading.Thread(target=self._guarded, args=(target, args),
+                         daemon=True).start()
 
-    def _worker_convert(self, ffmpeg, out_dir):
-        total = len(self.files)
+    def _guarded(self, target, args):
+        """Bungkus worker: exception apa pun dilaporkan, UI tidak nyangkut."""
+        try:
+            target(*args)
+        except Exception as e:                      # noqa: BLE001
+            self._q.put(("err", "Kesalahan tak terduga: {!r}\n".format(e),
+                         self._job_total))
+            self._q.put(("done", 0, self._job_total))
+
+    def _worker_convert(self, files, ffmpeg, out_dir, res, cover):
+        total = len(files)
         ok_count = 0
-        for i, src in enumerate(self.files, 1):
-            # callback progres real-time; payload = rasio 0..1 per file
+        cancelled = False
+
+        for i, src in enumerate(files, 1):
+            if self._cancel.is_set():
+                cancelled = True
+                break
+
+            name = os.path.basename(src)
+            self._q.put(("stage", "Mengonversi {}/{}: {}".format(
+                i, total, name), i))
+
             def _prog(ratio, i=i, total=total):
                 overall = (i - 1 + ratio) / total
                 self._q.put(("progress", overall, i))
 
-            ok, dst, info, note = core.convert_one(
-                src, ffmpeg, res=core.DEFAULT_RES, out_dir=out_dir,
-                progress_cb=_prog)
-            name = os.path.basename(src)
-            if ok:
-                ok_count += 1
-                self._q.put(("ok", "[✓] {} → {}\n       ({}, audio {})\n"
-                             .format(name, os.path.basename(dst), info, note), i))
-            else:
-                self._q.put(("err", "[✗] {} GAGAL — {}\n".format(name, info), i))
-        self._q.put(("done", ok_count, total))
+            res_one = core.convert_one(
+                src, ffmpeg, res=res, out_dir=out_dir, cover=cover,
+                progress_cb=_prog, cancel=self._cancel)
 
-    def _worker_stitch(self, ffmpeg, out_dir, name, make_video):
+            if res_one.ok:
+                ok_count += 1
+                self._q.put(("ok", "[✓] {} → {}\n      ({}, audio {})".format(
+                    name, os.path.basename(res_one.dst or ""),
+                    res_one.info, res_one.note), i))
+            elif "dibatalkan" in (res_one.info or "").lower():
+                cancelled = True
+                break
+            else:
+                self._q.put(("err", "[✗] {} GAGAL — {}".format(
+                    name, res_one.info), i))
+
+        self._q.put(("done", ok_count, total, cancelled))
+
+    def _worker_stitch(self, files, ffmpeg, out_dir, name, make_video, res,
+                       cover):
+        total = len(files)
+        self._q.put(("stage", "Menggabung {} file...".format(total), 1))
+
         def _prog(ratio):
             self._q.put(("progress", ratio, 1))
 
-        ok, dst, info, note = core.stitch_audio(
-            self.files, ffmpeg, out_dir=out_dir, name=name or None,
-            make_video=make_video, res=core.DEFAULT_RES, progress_cb=_prog)
+        res_one = core.stitch_audio(
+            files, ffmpeg, out_dir=out_dir, name=name or None,
+            make_video=make_video, res=res, cover=cover,
+            progress_cb=_prog, cancel=self._cancel)
 
-        if ok:
-            self._q.put(("ok", "[✓] {} file digabung → {}\n       ({}, audio {})\n"
-                         .format(len(self.files), os.path.basename(dst or ""),
-                                 info, note), 1))
-        else:
-            self._q.put(("err", "[✗] Gagal gabung — {}\n".format(info), 1))
-        self._q.put(("done", 1 if ok else 0, 1))
+        cancelled = "dibatalkan" in (res_one.info or "").lower()
+        if res_one.ok:
+            self._q.put(("ok", "[✓] {} file digabung → {}\n      ({}, audio {})"
+                         .format(total, os.path.basename(res_one.dst or ""),
+                                 res_one.info, res_one.note), 1))
+        elif not cancelled:
+            self._q.put(("err", "[✗] Gagal gabung — {}".format(res_one.info), 1))
+
+        self._q.put(("done", 1 if res_one.ok else 0, 1, cancelled))
+
+    def cancel(self):
+        if self._running:
+            self._cancel.set()
+            self.btn_cancel.configure(state="disabled", text="Membatalkan...")
+            self.lbl_progress.configure(text="Membatalkan...")
 
     def _poll(self):
+        if self._closing:
+            return
         try:
             while True:
-                kind, payload, i = self._q.get_nowait()
+                item = self._q.get_nowait()
+                kind = item[0]
+
                 if kind == "progress":
-                    self.progress.set(payload)
+                    value = item[1]
+                    self.progress.set(value)
+                    # Tampilkan persentase supaya jelas prosesnya hidup,
+                    # terutama untuk rekaman pendek yang selesai cepat.
+                    self.lbl_progress.configure(
+                        text="{}  ·  {:.0f}%".format(self._stage_text,
+                                                     value * 100),
+                        text_color=MUTED)
                     continue
-                if kind in ("ok", "err"):
-                    self.progress.set(i / max(1, self._job_total))
+
+                if kind == "stage":
+                    self._stage_text = item[1]
+                    self.lbl_progress.configure(text=self._stage_text,
+                                                text_color=MUTED)
+                    continue
+
+                if kind == "meta":
+                    self._render_files()
+                    continue
+
                 if kind == "ok":
-                    self._log(payload, "ok")
-                elif kind == "err":
-                    self._log(payload, "err")
-                elif kind == "done":
-                    total = i
-                    ok = payload
-                    self.progress.set(1.0)
-                    self._running = False
-                    self.btn_go.configure(
-                        state="normal",
-                        text="Gabung Jadi Satu" if self._job_mode == MODE_STITCH
-                        else "Convert")
-                    self.seg.configure(state="normal")
-                    if self._job_mode == MODE_STITCH:
-                        self._log("Selesai: gabungan {}."
-                                  .format("berhasil" if ok else "GAGAL"),
-                                  "ok" if ok else "err")
-                    else:
-                        self._log("Selesai: {} dari {} file berhasil."
-                                  .format(ok, total), "ok" if ok else "err")
-                    return
+                    self._log(item[1], "ok")
+                    continue
+
+                if kind == "err":
+                    self._log(item[1], "err")
+                    continue
+
+                if kind == "done":
+                    self._finish(*item[1:])
+                    continue
         except queue.Empty:
             pass
-        self.after(100, self._poll)
+        self.after(80, self._poll)
+
+    def _finish(self, ok_count, total, cancelled=False):
+        self.progress.set(1.0 if not cancelled else self.progress.get())
+        self._running = False
+        self.btn_go.configure(
+            state="normal",
+            text="Gabung Jadi Satu" if self._job_mode == MODE_STITCH
+            else "Convert",
+            fg_color=ACCENT, text_color="#ffffff")
+        self.btn_cancel.configure(state="disabled", text="Batal")
+        self.seg.configure(state="normal")
+        self.btn_add.configure(state="normal")
+        self.btn_clear.configure(state="normal")
+
+        if cancelled:
+            self.lbl_progress.configure(text="Dibatalkan.", text_color="#d29922")
+            self._log("Dibatalkan oleh pengguna.", "warn")
+            return
+
+        if self._job_mode == MODE_STITCH:
+            if ok_count:
+                self.lbl_progress.configure(text="Selesai — hasil siap.",
+                                            text_color=ACCENT)
+                self._log("Selesai: gabungan berhasil.", "ok")
+                self.btn_open_out.configure(state="normal")
+                self._last_out = self._last_out or (
+                    self.files[0] and os.path.dirname(self.files[0]))
+            else:
+                self.lbl_progress.configure(text="Gagal menggabung.",
+                                            text_color=DANGER)
+                self._log("Selesai: gabungan GAGAL.", "err")
+        else:
+            if ok_count == total:
+                self.lbl_progress.configure(
+                    text="Selesai — {} file berhasil.".format(ok_count),
+                    text_color=ACCENT)
+            elif ok_count:
+                self.lbl_progress.configure(
+                    text="Selesai — {} dari {} file berhasil.".format(
+                        ok_count, total), text_color="#d29922")
+            else:
+                self.lbl_progress.configure(text="Semua file gagal.",
+                                            text_color=DANGER)
+            self._log("Selesai: {} dari {} file berhasil.".format(
+                ok_count, total), "ok" if ok_count else "err")
+            if ok_count:
+                self.btn_open_out.configure(state="normal")
+
+    def _on_close(self):
+        if self._running:
+            if not messagebox.askyesno(
+                    "Masih memproses",
+                    "Proses masih berjalan. Batalkan dan keluar?"):
+                return
+            self._cancel.set()
+        self._closing = True
+        self.destroy()
 
 
 def main():

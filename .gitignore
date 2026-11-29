@@ -6,3 +6,9 @@ bin/
 build/
 dist/
 *.spec
+.testtmp/
+.pythonpath/
+
+# artefak lokal (dependensi uji / file sementara)
+.pkgs/
+.tmp/
