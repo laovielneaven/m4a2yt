@@ -75,12 +75,19 @@ def build_parser():
     mode.add_argument("--split", action="store_true",
                       help="potong tiap file jadi beberapa bagian")
 
-    ap.add_argument("--to", choices=["m4a", "mp4"], default="m4a",
+    ap.add_argument("--to", choices=["m4a", "mp4", "mkv"], default="m4a",
                     help="format hasil --extract / --split (default: m4a)")
     ap.add_argument("--every", default=None,
                     help="panjang tiap potongan, mis. 10m / 90s / 1:30")
     ap.add_argument("--parts", default=None,
                     help="jumlah potongan sama panjang, mis. 3")
+    ap.add_argument("--max-mb", default=None,
+                    help="batas ukuran tiap potongan dalam MB, mis. 70 "
+                         "(bagian terakhir berisi sisanya)")
+    ap.add_argument("--video-mode", choices=["copy", "reencode"],
+                    default="reencode",
+                    help="potong video: copy (cepat, potongan bisa meleset) "
+                         "atau reencode (presisi, default)")
     ap.add_argument("--name", default=None,
                     help="nama dasar hasil gabungan/ekstrak/potong")
     ap.add_argument("--mp4", action="store_true",
@@ -120,10 +127,14 @@ def main(argv=None):
         return _fail("--res tidak valid: {} (contoh: 640x360)".format(args.res))
 
     # ------------------------------------------------------------ validasi
-    every = parts = None
+    every = parts = max_mb = None
     if args.split:
-        if not args.every and not args.parts:
-            return _fail("--split butuh --every WAKTU atau --parts N")
+        chosen = [x for x in (args.every, args.parts, args.max_mb) if x]
+        if not chosen:
+            return _fail("--split butuh salah satu: --every WAKTU, --parts N, "
+                         "atau --max-mb MB")
+        if len(chosen) > 1:
+            return _fail("pilih salah satu: --every / --parts / --max-mb")
         if args.every:
             every = core.parse_time_spec(args.every)
             if every is None:
@@ -136,8 +147,16 @@ def main(argv=None):
                 return _fail("--parts harus angka: " + str(args.parts))
             if parts < 1:
                 return _fail("--parts minimal 1")
-    elif args.every or args.parts:
-        return _fail("--every / --parts hanya dipakai bersama --split")
+        if args.max_mb:
+            try:
+                max_mb = float(str(args.max_mb).replace(",", "."))
+            except (TypeError, ValueError):
+                return _fail("--max-mb harus angka (MB): " + str(args.max_mb))
+            if max_mb <= 0:
+                return _fail("--max-mb harus lebih dari 0")
+    elif args.every or args.parts or args.max_mb:
+        return _fail("--every / --parts / --max-mb hanya dipakai bersama "
+                     "--split")
 
     # ------------------------------------------------------- kumpulkan file
     if args.extract:
@@ -198,6 +217,8 @@ def main(argv=None):
     if args.split:
         if every:
             cara = "tiap {}".format(core.human_duration(every))
+        elif max_mb:
+            cara = "maksimal {:g} MB per bagian".format(max_mb)
         else:
             cara = "{} bagian sama panjang".format(parts)
         print("Memotong {} file (hasil: {}, {})...".format(
@@ -206,18 +227,23 @@ def main(argv=None):
         total_bagian = 0
         for i, f in enumerate(files, 1):
             print("[{}/{}] {}".format(i, len(files), os.path.basename(f)))
-            res = core.split_audio(
-                f, ffmpeg, every=every, parts=parts, out_format=args.to,
-                out_dir=args.out,
+            res = core.split_media(
+                f, ffmpeg, every=every, parts=parts, max_mb=max_mb,
+                out_format=args.to, out_dir=args.out,
                 name=args.name if len(files) == 1 else None,
                 res=args.res, cover=args.cover,
+                video_mode=(core.VIDEO_COPY if args.video_mode == "copy"
+                            else core.VIDEO_REENCODE),
                 progress_cb=_progress_printer())
             print()
             if res.ok:
                 total_bagian += len(res.outputs)
                 for p in res.outputs:
-                    print("     OK  -> {}".format(os.path.basename(p)))
-                print("     ({}, audio {})".format(res.info, res.note))
+                    size = os.path.getsize(p) / (1024 * 1024)
+                    print("     OK  -> {}  ({:.1f} MB)".format(
+                        os.path.basename(p), size))
+                print("     ({}{})".format(
+                    res.info, ", " + res.note if res.note else ""))
             else:
                 gagal += 1
                 print("     GAGAL: {}".format(res.info))

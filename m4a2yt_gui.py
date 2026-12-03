@@ -49,7 +49,7 @@ FONT = "Segoe UI"
 MODE_CONVERT = "Konversi"
 MODE_STITCH = "Gabung Audio"
 MODE_EXTRACT = "Ekstrak Audio"
-MODE_SPLIT = "Potong Audio"
+MODE_SPLIT = "Potong"
 
 MODES = (MODE_CONVERT, MODE_STITCH, MODE_EXTRACT, MODE_SPLIT)
 
@@ -63,6 +63,15 @@ ACTION_LABEL = {
 
 SPLIT_EVERY = "Tiap durasi"
 SPLIT_PARTS = "Jumlah bagian"
+SPLIT_SIZE = "Maksimal MB"
+
+# Mode potong video.
+VLABEL_FAST = "Cepat (copy)"
+VLABEL_PRECISE = "Presisi"
+
+# Format hasil per jenis sumber.
+AUDIO_FORMATS = ("M4A", "MP4")
+VIDEO_FORMATS = ("MP4", "MKV")
 
 
 # ------------------------------------------------------------- utilitas
@@ -206,6 +215,7 @@ class M4a2YtApp(ctk.CTk):
         self.fmt_split = tk.StringVar(value="M4A")
         self.split_mode = tk.StringVar(value=SPLIT_EVERY)
         self.split_value = tk.StringVar(value="5m")
+        self.video_mode = tk.StringVar(value=VLABEL_PRECISE)
         self.res_label = tk.StringVar(value=list(core.RES_CHOICES)[0])
         self.cover_path = tk.StringVar(value="")
 
@@ -508,9 +518,9 @@ class M4a2YtApp(ctk.CTk):
         ).grid(row=0, column=0, sticky="w", padx=(14, 10), pady=(9, 2))
 
         self.seg_split = ctk.CTkSegmentedButton(
-            self.frame_split, values=[SPLIT_EVERY, SPLIT_PARTS],
+            self.frame_split, values=[SPLIT_EVERY, SPLIT_PARTS, SPLIT_SIZE],
             variable=self.split_mode, command=self._on_split_mode,
-            width=220, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
+            width=300, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
         self.seg_split.grid(row=0, column=1, sticky="w", pady=(9, 2))
 
         self.ent_split = ctk.CTkEntry(
@@ -527,15 +537,36 @@ class M4a2YtApp(ctk.CTk):
         ).grid(row=0, column=3, sticky="w", padx=(0, 10), pady=(9, 2))
 
         self.seg_fmt_split = ctk.CTkSegmentedButton(
-            self.frame_split, values=["M4A", "MP4"],
+            self.frame_split, values=list(AUDIO_FORMATS),
             variable=self.fmt_split, command=lambda _v: self._refresh_options(),
             width=150, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
         self.seg_fmt_split.grid(row=0, column=4, sticky="w", pady=(9, 2))
 
+        # Mode potong video: hanya tampil kalau file yang dipilih video.
+        self.frame_vmode = ctk.CTkFrame(self.frame_split, fg_color="transparent")
+        self.frame_vmode.grid(row=1, column=0, columnspan=5, sticky="ew",
+                              padx=14, pady=(2, 2))
+
+        ctk.CTkLabel(
+            self.frame_vmode, text="Cara memotong video",
+            font=ctk.CTkFont(FONT, 13, "bold"), anchor="w"
+        ).grid(row=0, column=0, sticky="w", padx=(0, 10))
+
+        self.seg_vmode = ctk.CTkSegmentedButton(
+            self.frame_vmode, values=[VLABEL_FAST, VLABEL_PRECISE],
+            variable=self.video_mode, command=lambda _v: self._update_split_preview(),
+            width=220, height=30, font=ctk.CTkFont(FONT, 12, "bold"))
+        self.seg_vmode.grid(row=0, column=1, sticky="w")
+
+        self.lbl_vmode_hint = ctk.CTkLabel(
+            self.frame_vmode, text="", font=ctk.CTkFont(FONT, 11),
+            text_color=MUTED, anchor="w")
+        self.lbl_vmode_hint.grid(row=0, column=2, sticky="w", padx=(12, 0))
+
         self.lbl_split_preview = ctk.CTkLabel(
             self.frame_split, text="", font=ctk.CTkFont(FONT, 11),
-            text_color=MUTED, anchor="w")
-        self.lbl_split_preview.grid(row=1, column=0, columnspan=5, sticky="ew",
+            text_color=MUTED, anchor="w", justify="left")
+        self.lbl_split_preview.grid(row=2, column=0, columnspan=5, sticky="ew",
                                     padx=14, pady=(0, 12))
 
         # --- Daftar file ------------------------------------------------
@@ -721,13 +752,27 @@ class M4a2YtApp(ctk.CTk):
         """Ganti cara potong: per durasi <-> jumlah bagian."""
         mode = value or self.split_mode.get()
         self.split_mode.set(mode)
+
+        # Ingat mode sebelumnya: angka "3" (jumlah bagian) tidak boleh
+        # dianggap sebagai 3 MB saat berpindah ke mode Maksimal MB.
+        previous = getattr(self, "_last_split_mode", None)
+        self._last_split_mode = mode
+        raw = str(self.split_value.get()).strip()
+        is_number = raw.replace(".", "").replace(",", "").isdigit()
+
         if mode == SPLIT_PARTS:
             self.ent_split.configure(placeholder_text="3")
-            if core.parse_time_spec(self.split_value.get()) is not None:
+            if not is_number:
                 self.split_value.set("3")
+        elif mode == SPLIT_SIZE:
+            self.ent_split.configure(placeholder_text="70")
+            if previous != SPLIT_SIZE or not is_number:
+                self.split_value.set("70")
         else:
             self.ent_split.configure(placeholder_text="5m")
-            if str(self.split_value.get()).strip().isdigit():
+            # Nilai yang bukan durasi valid (mis. sisa "abc" dari mode lain)
+            # diganti default supaya tidak ada input menggantung yang salah.
+            if core.parse_time_spec(raw) is None:
                 self.split_value.set("5m")
         self._update_split_preview()
 
@@ -757,12 +802,21 @@ class M4a2YtApp(ctk.CTk):
                 text="File video atau audio — audionya akan diambil")
             self.rb_same.configure(text="Folder yang sama dengan file input")
         elif mode == MODE_SPLIT:
-            self.lbl_files.configure(
-                text="File yang akan dipotong (satu file = beberapa bagian)")
+            if self._split_has_video():
+                self.lbl_files.configure(
+                    text="File video/audio yang akan dipotong "
+                         "(satu file = beberapa bagian)")
+            else:
+                self.lbl_files.configure(
+                    text="File yang akan dipotong (satu file = beberapa bagian)")
             self.rb_same.configure(text="Folder yang sama dengan file input")
         else:
             self.lbl_files.configure(text="File audio")
             self.rb_same.configure(text="Folder yang sama dengan file input")
+
+        # Opsi khusus potong video + format hasil yang sesuai jenis file.
+        if mode == MODE_SPLIT:
+            self._sync_split_options()
 
         # Resolusi & latar hanya berguna kalau hasilnya video.
         if self._output_is_video():
@@ -773,8 +827,41 @@ class M4a2YtApp(ctk.CTk):
         self._render_files()
         self._update_split_preview()
 
+    def _split_has_video(self):
+        """True kalau ada file VIDEO di daftar (untuk mode Potong)."""
+        for path in self.files:
+            info = self.meta.get(path) or {}
+            if info.get("has_video"):
+                return True
+            if core.is_video_file(path):
+                return True
+        return False
+
+    def _sync_split_options(self):
+        """Atur pilihan format & tampilkan opsi video sesuai isi daftar."""
+        has_video = self._split_has_video()
+        choices = list(VIDEO_FORMATS if has_video else AUDIO_FORMATS)
+
+        if list(self.seg_fmt_split.cget("values")) != choices:
+            current = self.fmt_split.get().upper()
+            self.seg_fmt_split.configure(values=choices)
+            if current not in choices:
+                self.fmt_split.set(choices[0])
+
+        if has_video:
+            self.frame_vmode.grid()
+            if self.video_mode.get() == VLABEL_FAST:
+                self.lbl_vmode_hint.configure(
+                    text="Cepat & tanpa turun kualitas, tapi potongan bisa "
+                         "meleset beberapa detik")
+            else:
+                self.lbl_vmode_hint.configure(
+                    text="Potongan tepat, tapi prosesnya lebih lama")
+        else:
+            self.frame_vmode.grid_remove()
+
     def _output_is_video(self):
-        """True kalau mode + opsi saat ini menghasilkan file video."""
+        """True kalau mode + opsi saat ini menghasilkan video BARU (dibuat)."""
         mode = self.mode.get()
         if mode == MODE_CONVERT:
             return True
@@ -783,14 +870,17 @@ class M4a2YtApp(ctk.CTk):
         if mode == MODE_EXTRACT:
             return self.fmt_extract.get().upper().startswith("MP4")
         if mode == MODE_SPLIT:
+            # Potong video asli tidak butuh resolusi/latar — videonya sudah ada.
+            if self._split_has_video():
+                return False
             return self.fmt_split.get().upper().startswith("MP4")
         return True
 
     def _active_format(self):
-        """Format hasil untuk mode ekstrak/potong: 'm4a' atau 'mp4'."""
+        """Format hasil mode ekstrak/potong: 'm4a'/'mp4'/'mkv'."""
         label = (self.fmt_split.get() if self.mode.get() == MODE_SPLIT
                  else self.fmt_extract.get())
-        return "mp4" if label.upper().startswith("MP4") else "m4a"
+        return label.strip().lower()
 
     def _toggle_out(self):
         on = self.out_choice.get() == "custom"
@@ -1012,7 +1102,9 @@ class M4a2YtApp(ctk.CTk):
     def _split_params(self):
         """Baca opsi potong. Return (kwargs, pesan_error)."""
         raw = self.split_value.get().strip()
-        if self.split_mode.get() == SPLIT_PARTS:
+        mode = self.split_mode.get()
+
+        if mode == SPLIT_PARTS:
             try:
                 parts = int(raw)
             except (TypeError, ValueError):
@@ -1020,6 +1112,16 @@ class M4a2YtApp(ctk.CTk):
             if parts < 1:
                 return (None, "Jumlah bagian minimal 1.")
             return ({"parts": parts}, None)
+
+        if mode == SPLIT_SIZE:
+            try:
+                max_mb = float(raw.replace(",", "."))
+            except (TypeError, ValueError):
+                return (None, "Batas ukuran harus angka dalam MB (contoh: 70).")
+            if max_mb <= 0:
+                return (None, "Batas ukuran harus lebih dari 0 MB.")
+            return ({"max_mb": max_mb}, None)
+
         every = core.parse_time_spec(raw)
         if every is None:
             return (None, "Durasi potong tidak valid. Contoh: 10m, 90s, 1:30.")
@@ -1043,13 +1145,19 @@ class M4a2YtApp(ctk.CTk):
 
         durs = [(self.meta.get(p) or {}).get("duration") or 0.0
                 for p in self.files]
+        sizes = [(self.meta.get(p) or {}).get("size") or 0
+                 for p in self.files]
         if not any(durs):
             self.lbl_split_preview.configure(
                 text="Durasi belum terbaca — coba lagi sebentar.",
                 text_color=MUTED)
             return
 
-        info = core.summarize_split(durs, **kwargs)
+        if "max_mb" in kwargs:
+            info = core.summarize_split(durs, sizes=sizes, **kwargs)
+        else:
+            info = core.summarize_split(durs, **kwargs)
+
         if not info["ok"]:
             self.lbl_split_preview.configure(
                 text="Pembagian tidak valid untuk file sependek ini.",
@@ -1061,18 +1169,27 @@ class M4a2YtApp(ctk.CTk):
             extra = "" if len(info["first"]) <= 6 else "  …"
             text = "Akan jadi {} bagian: {}{}".format(
                 info["total"], " · ".join(shown), extra)
+            if "max_mb" in kwargs:
+                text += "  (tiap bagian ≤ {:g} MB)".format(kwargs["max_mb"])
             if info["total"] <= 1:
                 # Jangan biarkan user mengira sudah terpotong padahal tidak.
-                text = ("File ini lebih pendek dari batas potong, jadi hasilnya "
-                        "tetap 1 file. Kecilkan durasinya kalau memang mau "
-                        "dipotong.")
+                if "max_mb" in kwargs:
+                    text = ("File ini sudah di bawah {:g} MB, jadi tidak perlu "
+                            "dipotong.").format(kwargs["max_mb"])
+                else:
+                    text = ("File ini lebih pendek dari batas potong, jadi "
+                            "hasilnya tetap 1 file. Kecilkan durasinya kalau "
+                            "memang mau dipotong.")
                 self.lbl_split_preview.configure(text=text, text_color=WARN)
                 return
             self.lbl_split_preview.configure(text=text, text_color=MUTED)
         else:
+            extra = ""
+            if "max_mb" in kwargs:
+                extra = "  (tiap bagian ≤ {:g} MB)".format(kwargs["max_mb"])
             self.lbl_split_preview.configure(
-                text="{} file → total {} bagian".format(
-                    len(self.files), info["total"]),
+                text="{} file → total {} bagian{}".format(
+                    len(self.files), info["total"], extra),
                 text_color=MUTED)
 
     # ---------------------------------------------------------------- log
@@ -1177,8 +1294,10 @@ class M4a2YtApp(ctk.CTk):
             target, args = self._worker_extract, (
                 files, ffmpeg, out_dir, fmt, res, cover)
         elif mode == MODE_SPLIT:
+            vmode = (core.VIDEO_COPY if self.video_mode.get() == VLABEL_FAST
+                     else core.VIDEO_REENCODE)
             target, args = self._worker_split, (
-                files, ffmpeg, out_dir, split_kwargs, fmt, res, cover)
+                files, ffmpeg, out_dir, split_kwargs, fmt, res, cover, vmode)
         else:
             target, args = self._worker_convert, (
                 files, ffmpeg, out_dir, res, cover)
@@ -1291,7 +1410,7 @@ class M4a2YtApp(ctk.CTk):
         self._q.put(("done", ok_count, total, cancelled))
 
     def _worker_split(self, files, ffmpeg, out_dir, split_kwargs, out_format,
-                      res, cover):
+                      res, cover, video_mode=core.VIDEO_REENCODE):
         total = len(files)
         ok_count = 0
         parts_total = 0
@@ -1309,17 +1428,18 @@ class M4a2YtApp(ctk.CTk):
             def _prog(ratio, i=i, total=total):
                 self._q.put(("progress", (i - 1 + ratio) / total, i))
 
-            multi = core.split_audio(
+            multi = core.split_media(
                 src, ffmpeg, out_dir=out_dir, out_format=out_format,
-                res=res, cover=cover, progress_cb=_prog,
-                cancel=self._cancel, **(split_kwargs or {}))
+                video_mode=video_mode, res=res, cover=cover,
+                progress_cb=_prog, cancel=self._cancel,
+                **(split_kwargs or {}))
 
             if multi.ok:
                 ok_count += 1
                 parts_total += len(multi.outputs)
-                self._q.put(("ok", "[✓] {} → {} bagian\n      ({}, audio {})"
-                             .format(name, len(multi.outputs),
-                                     multi.info, multi.note), i))
+                self._q.put(("ok", "[✓] {} → {} bagian\n      ({}{})"
+                             .format(name, len(multi.outputs), multi.info,
+                                     ", " + multi.note if multi.note else ""), i))
             elif "dibatalkan" in (multi.info or "").lower():
                 cancelled = True
                 break
@@ -1361,7 +1481,12 @@ class M4a2YtApp(ctk.CTk):
                     continue
 
                 if kind == "meta":
-                    self._render_files()
+                    if self.mode.get() == MODE_SPLIT:
+                        # Jenis file (video/audio) baru diketahui setelah
+                        # probe selesai -> sesuaikan opsi & format hasil.
+                        self._refresh_options()
+                    else:
+                        self._render_files()
                     self._update_split_preview()
                     continue
 

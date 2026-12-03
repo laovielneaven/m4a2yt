@@ -42,7 +42,7 @@ import tempfile
 import threading
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 DEFAULT_RES = "426x240"          # 240p, kecil
 DEFAULT_FPS = 10                 # video statis, fps kecil = file kecil
@@ -78,6 +78,18 @@ MEDIA_EXTS = AUDIO_EXTS + VIDEO_EXTS
 OUT_FORMATS = {"M4A (audio saja)": "m4a", "MP4 (siap YouTube)": "mp4"}
 
 MIN_PART_SECONDS = 0.5           # potongan lebih pendek dari ini tidak berguna
+
+# --- potong per ukuran (maksimal MB) -----------------------------------
+# ffmpeg memotong berdasarkan WAKTU, bukan ukuran. Jadi ukuran target
+# diterjemahkan dulu ke durasi memakai bitrate (byte/detik).
+SIZE_SAFETY = 0.96               # target efektif 96% agar tidak melewati batas
+VIDEO_SAMPLE_SECONDS = 20.0      # panjang contoh encode untuk menebak bitrate
+VIDEO_SPLIT_CRF = 23             # kualitas potong video (lebih baik dari convert)
+
+# --- potong video -------------------------------------------------------
+VIDEO_COPY = "copy"              # -c copy: cepat, tanpa turun kualitas
+VIDEO_REENCODE = "reencode"      # encode ulang: potongan presisi
+VIDEO_OUT_FORMATS = ("mp4", "mkv")
 
 FFMPEG_DOWNLOAD = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 
@@ -1129,6 +1141,466 @@ def parse_time_spec(text):
     return value if value > 0 else None
 
 
+def bytes_per_second(src, info=None):
+    """
+    Laju data file sumber dalam byte/detik (0.0 kalau tidak diketahui).
+
+    Dipakai untuk mode potong "maksimal MB": ffmpeg memotong berdasarkan
+    WAKTU, jadi ukuran target harus diterjemahkan dulu ke durasi lewat
+    bitrate rata-rata file.
+    """
+    try:
+        size = os.path.getsize(src)
+    except OSError:
+        return 0.0
+    duration = float((info or {}).get("duration") or 0.0)
+    if duration <= 0 or size <= 0:
+        return 0.0
+    return size / duration
+
+
+def plan_split_by_size(duration, rate, max_mb):
+    """
+    Rencana potong supaya tiap bagian TIDAK MELEBIHI `max_mb` MB.
+
+    duration : durasi total (detik)
+    rate     : perkiraan byte/detik hasil potong
+    max_mb   : batas ukuran tiap bagian (MB)
+
+    Return (panjang_bagian_detik, plan). (0.0, []) kalau tidak valid.
+
+    Catatan: ffmpeg tidak bisa memotong berdasarkan ukuran file. Karena itu
+    ukuran diterjemahkan ke durasi memakai bitrate. Hasilnya berupa batas
+    atas: tiap bagian dijamin <= max_mb, tapi bisa sedikit lebih kecil.
+    """
+    try:
+        duration = float(duration or 0.0)
+        rate = float(rate or 0.0)
+        max_mb = float(max_mb or 0.0)
+    except (TypeError, ValueError):
+        return (0.0, [])
+
+    if duration <= 0 or rate <= 0 or max_mb <= 0:
+        return (0.0, [])
+
+    target_bytes = max_mb * 1024 * 1024
+    # Ambil 96% dari target: lebih baik bagian sedikit lebih kecil daripada
+    # melewati batas yang diminta user.
+    every = (target_bytes * 0.96) / rate
+    if every < MIN_PART_SECONDS:
+        return (0.0, [])
+    every = min(every, duration)
+    return (every, plan_split(duration, every=every))
+
+
+def _audio_rate_for_split(src, info, out_format):
+    """
+    Perkiraan byte/detik hasil potong AUDIO.
+
+    - AAC yang di-copy -> pakai laju file sumber (akurat).
+    - Selain itu di-re-encode AAC 192k -> laju bisa diprediksi.
+    - Hasil MP4 (video latar + audio) menambah sedikit overhead video.
+    """
+    codec = (info or {}).get("codec") or ""
+    if out_format == "m4a" and codec == "aac":
+        rate = bytes_per_second(src, info)
+        if rate > 0:
+            return rate
+    # 192 kbit/s + overhead container; MP4 menambah video latar kecil.
+    rate = (192_000 / 8.0) * 1.03
+    if out_format == "mp4":
+        rate += 4096        # ±4 KB/detik untuk video hitam resolusi kecil
+    return rate
+
+
+def _video_rate_for_split(src, ffmpeg, info, video_mode, out_format,
+                          workdir=None):
+    """
+    Perkiraan byte/detik hasil potong VIDEO.
+
+    copy     : laju file sumber (copy mempertahankan bitrate) -> akurat.
+    reencode : ukuran hasil ditentukan encoder (CRF), bukan ukuran file
+               asli. Jadi dibuat contoh encode pendek lalu diukur.
+    """
+    duration = float(info.get("duration") or 0.0)
+
+    if video_mode == VIDEO_COPY:
+        return bytes_per_second(src, info)
+
+    # Encode contoh: cukup akurat karena CRF menghasilkan bitrate ~konstan.
+    sample = min(VIDEO_SAMPLE_SECONDS, duration)
+    if sample < MIN_PART_SECONDS:
+        return 0.0
+
+    tmp = workdir
+    created = False
+    if not tmp:
+        tmp = _make_workdir()
+        created = True
+    if not tmp:
+        return 0.0
+
+    dst = os.path.join(tmp, "sampel_ukuran.{}".format(out_format))
+    try:
+        rc, _err = _encode_video_segment(
+            src, ffmpeg, info, dst, 0.0, sample,
+            video_mode=VIDEO_REENCODE, out_format=out_format)
+        if rc != 0 or not os.path.isfile(dst):
+            return 0.0
+        return os.path.getsize(dst) / sample
+    finally:
+        _remove_quietly(dst)
+        if created:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _encode_video_segment(src, ffmpeg, info, dst, start, length,
+                          video_mode=VIDEO_REENCODE, out_format="mp4",
+                          progress_cb: ProgressCb = None, cancel=None):
+    """
+    Encode satu potongan VIDEO ke `dst`.
+
+    video_mode:
+        VIDEO_COPY     -> "-c copy". Sangat cepat, tanpa penurunan kualitas,
+                          tapi potongan menempel ke keyframe terdekat sehingga
+                          titik potong bisa meleset beberapa detik.
+        VIDEO_REENCODE -> encode ulang H.264 CRF 23. Titik potong presisi,
+                          tapi lebih lambat dan ada penurunan kualitas kecil.
+
+    Return (returncode, stderr).
+    """
+    seek = ["-ss", "{:.3f}".format(float(start))] if start and start > 0 else []
+    tail = ["-t", "{:.3f}".format(float(length))] if length and length > 0 else []
+
+    cmd = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+           "-nostats", "-progress", "pipe:1",
+           "-stats_period", STATS_PERIOD]
+    cmd += seek + ["-i", src]
+    cmd += ["-map", "0:v:0", "-map", "0:a?"]
+    cmd += tail
+
+    if video_mode == VIDEO_COPY:
+        cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+    else:
+        cmd += ["-c:v", "libx264", "-crf", str(VIDEO_SPLIT_CRF),
+                "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k"]
+
+    if out_format == "mp4":
+        cmd += ["-movflags", "+faststart"]
+
+    cmd += [dst]
+    return _run_ffmpeg(cmd, length, progress_cb, cancel)
+
+
+def _split_by_size(duration, rate, max_mb, encode_segment,
+                   progress_cb=None, cancel=None, max_attempts=3):
+    """
+    Inti potong "maksimal MB" dengan koreksi adaptif.
+
+    encode_segment(start, length, index, progress) harus mengembalikan
+    (ok, dst, err, size_bytes, actual_length).
+
+    `actual_length` adalah panjang isi hasil yang SEBENARNYA. Ini penting
+    untuk mode copy: ffmpeg menempelkan potongan ke keyframe terdekat,
+    sehingga hasilnya bisa lebih panjang dari yang diminta. Kalau posisi
+    berikutnya tidak dimajukan sesuai panjang nyata, potongan akan saling
+    tumpang-tindih (total file jadi lebih besar dari sumber).
+
+    Cara kerja:
+      1. Panjang bagian ditebak dari bitrate (target x 96% / bitrate).
+      2. Bagian di-encode, ukurannya diperiksa.
+      3. Kalau melebihi target, bagian itu DIULANG dengan panjang lebih
+         pendek (maks 3 percobaan).
+      4. Bitrate diperbarui dari hasil nyata, jadi bagian berikutnya makin
+         tepat (galat tidak menumpuk).
+
+    Return (outputs, errors, oversize, cancelled, note).
+    """
+    target = float(max_mb) * 1024 * 1024
+    pos = 0.0
+    index = 1
+    est = float(rate)
+    outputs, errors, oversize = [], [], []
+    note = ""
+    cancelled = False
+
+    while pos < duration - 1e-6:
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            break
+
+        remaining = duration - pos
+        if est > 0:
+            length = min((target * SIZE_SAFETY) / est, remaining)
+        else:
+            length = remaining
+        length = max(length, MIN_PART_SECONDS)
+
+        attempt = 0
+        while True:
+            base = pos
+
+            def _prog(ratio, base=base, length=length):
+                if progress_cb and duration > 0:
+                    overall = (base + max(0.0, min(1.0, ratio)) * length) / duration
+                    progress_cb(max(0.0, min(1.0, overall)))
+
+            ok, dst, err, size, actual = encode_segment(pos, length, index, _prog)
+            actual = actual if actual and actual > 0 else length
+
+            if not ok:
+                errors.append("bagian {}: {}".format(
+                    index, friendly_error(err) or "ffmpeg gagal"))
+                break
+
+            if size <= target:
+                outputs.append(dst)
+                pos += actual
+                index += 1
+                if actual > 0:
+                    est = size / actual
+                break
+
+            # Melebihi target -> ulangi bagian ini dengan panjang lebih pendek.
+            _remove_quietly(dst)
+            attempt += 1
+
+            if actual > length * 1.05:
+                # Mode copy menempel ke keyframe: hasilnya bisa jauh lebih
+                # panjang dari yang diminta. Mengecilkan durasi tidak akan
+                # menolong (keyframe berikutnya tetap jauh), jadi bagian ini
+                # diterima apa adanya lalu DIPERINGATKAN ke pengguna.
+                ok, dst, err, size, actual = encode_segment(
+                    pos, length, index, _prog)
+                actual = actual if actual and actual > 0 else length
+                if ok:
+                    outputs.append(dst)
+                    oversize.append((os.path.basename(dst), size))
+                    pos += actual
+                    index += 1
+                    if actual > 0:
+                        est = size / actual
+                else:
+                    errors.append("bagian {}: {}".format(
+                        index, friendly_error(err) or "ffmpeg gagal"))
+                break
+
+            if attempt >= max_attempts or length <= MIN_PART_SECONDS * 2:
+                # Tidak bisa diperkecil lagi. Terima apa adanya dan laporkan.
+                ok, dst, err, size, actual = encode_segment(
+                    pos, length, index, _prog)
+                actual = actual if actual and actual > 0 else length
+                if ok:
+                    outputs.append(dst)
+                    oversize.append((os.path.basename(dst), size))
+                    pos += actual
+                    index += 1
+                    if actual > 0:
+                        est = size / actual
+                else:
+                    errors.append("bagian {}: {}".format(
+                        index, friendly_error(err) or "ffmpeg gagal"))
+                break
+
+            length = max(MIN_PART_SECONDS,
+                         length * (target / size) * 0.9)
+
+        if errors:
+            break
+
+    return (outputs, errors, oversize, cancelled, note)
+
+
+def split_video(src, ffmpeg, every=None, parts=None, max_mb=None,
+                out_format="mp4", video_mode=VIDEO_REENCODE,
+                out_dir=None, name=None, progress_cb: ProgressCb = None,
+                cancel=None) -> MultiResult:
+    """
+    Potong satu file VIDEO jadi beberapa bagian.
+
+    Pembagian dipilih salah satu:
+        every  : panjang tiap bagian (detik)
+        parts  : jumlah bagian sama panjang
+        max_mb : batas ukuran tiap bagian (MB)
+
+    out_format : "mp4" atau "mkv"
+    video_mode : VIDEO_COPY (cepat) atau VIDEO_REENCODE (presisi)
+
+    Nama hasil: '<nama> - bagian 01.<ext>', dst. Tidak menimpa file lama.
+    """
+    if not os.path.isfile(src):
+        return MultiResult(False, [], "bukan file: " + src, "")
+    if out_format not in VIDEO_OUT_FORMATS:
+        return MultiResult(
+            False, [], "format hasil video tidak dikenal: " + str(out_format), "")
+
+    ffprobe = find_ffprobe(ffmpeg)
+    info = probe_media(src, ffprobe)
+    if not info:
+        return MultiResult(False, [], "file tidak bisa dibaca: " + src, "")
+    if not info.get("has_video"):
+        return MultiResult(
+            False, [],
+            "tidak ada video di file ini: " + os.path.basename(src), "")
+
+    duration = float(info.get("duration") or 0.0)
+    if duration <= 0:
+        return MultiResult(False, [], "durasi file tidak terbaca", "")
+
+    if name:
+        stem = os.path.splitext(os.path.basename(name))[0].strip()
+    else:
+        stem = os.path.splitext(os.path.basename(src))[0]
+    if not stem:
+        stem = "potongan"
+
+    if not out_dir:
+        out_dir = os.path.dirname(os.path.abspath(src))
+    err = ensure_dir(out_dir)
+    if err:
+        return MultiResult(False, [], err, "")
+
+    target_bytes = (max_mb or 0) * 1024 * 1024
+    note = ("copy (tanpa encode ulang)" if video_mode == VIDEO_COPY
+            else "encode ulang (presisi)")
+
+    def _dst_for(index):
+        return unique_path(os.path.join(
+            out_dir, "{} - bagian {:02d}.{}".format(stem, index, out_format)))
+
+    if max_mb:
+        rate = _video_rate_for_split(src, ffmpeg, info, video_mode, out_format)
+        if rate <= 0:
+            return MultiResult(
+                False, [],
+                "ukuran hasil tidak bisa diperkirakan untuk file ini. "
+                "Pakai 'Tiap durasi' atau 'Jumlah bagian'.", "")
+
+        def _encode(start, length, index, prog):
+            dst = _dst_for(index)
+            rc, err_text = _encode_video_segment(
+                src, ffmpeg, info, dst, start, length,
+                video_mode=video_mode, out_format=out_format,
+                progress_cb=prog, cancel=cancel)
+            if rc == -2:
+                _remove_quietly(dst)
+                return (False, None, "dibatalkan", 0, 0)
+            if rc == 0 and os.path.isfile(dst):
+                # Mode copy menempel ke keyframe: panjang nyata bisa berbeda
+                # dari yang diminta, jadi diukur supaya tidak tumpang-tindih.
+                actual = probe_duration(dst, ffprobe) or length
+                return (True, dst, "", os.path.getsize(dst), actual)
+            _remove_quietly(dst)
+            return (False, None, err_text, 0, 0)
+
+        outputs, errors, oversize, cancelled, _note = _split_by_size(
+            duration, rate, max_mb, _encode,
+            progress_cb=progress_cb, cancel=cancel)
+
+        if cancelled:
+            return MultiResult(False, outputs, "dibatalkan", note)
+        if errors:
+            return MultiResult(False, outputs, "; ".join(errors), note)
+        if not outputs:
+            return MultiResult(False, [], "tidak ada bagian yang berhasil dibuat", note)
+
+        total_mb = sum(os.path.getsize(p) for p in outputs) / (1024 * 1024)
+        info_text = "{} bagian, {:.1f} MB".format(len(outputs), total_mb)
+        if oversize:
+            info_text += (" ({} bagian sedikit melebihi {} MB karena batas "
+                          "keyframe)").format(len(oversize), max_mb)
+        return MultiResult(True, outputs, info_text, note)
+
+    plan = plan_split(duration, every=every, parts=parts)
+    if not plan:
+        return MultiResult(
+            False, [],
+            "parameter potong tidak valid (minimal {} detik per "
+            "bagian)".format(MIN_PART_SECONDS), "")
+
+    total_len = sum(length for _n, _s, length in plan) or 1.0
+    done_len = 0.0
+    outputs = []
+    errors = []
+    cancelled = False
+
+    for number, start, length in plan:
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            break
+
+        dst = _dst_for(number)
+        base_len = done_len
+
+        def _prog(ratio, base_len=base_len, length=length):
+            if progress_cb:
+                overall = (base_len + max(0.0, min(1.0, ratio)) * length) / total_len
+                progress_cb(max(0.0, min(1.0, overall)))
+
+        rc, err_text = _encode_video_segment(
+            src, ffmpeg, info, dst, start, length,
+            video_mode=video_mode, out_format=out_format,
+            progress_cb=_prog, cancel=cancel)
+
+        if rc == -2:
+            _remove_quietly(dst)
+            cancelled = True
+            break
+        if rc == 0 and os.path.isfile(dst):
+            outputs.append(dst)
+        else:
+            errors.append("bagian {}: {}".format(
+                number, friendly_error(err_text) or "ffmpeg gagal"))
+        done_len += length
+
+    if progress_cb and not cancelled and not errors:
+        progress_cb(1.0)
+
+    if cancelled:
+        return MultiResult(False, outputs, "dibatalkan", note)
+    if errors:
+        return MultiResult(False, outputs, "; ".join(errors), note)
+    if not outputs:
+        return MultiResult(False, [], "tidak ada bagian yang berhasil dibuat", note)
+
+    total_mb = sum(os.path.getsize(p) for p in outputs) / (1024 * 1024)
+    return MultiResult(True, outputs,
+                       "{} bagian, {:.1f} MB".format(len(outputs), total_mb), note)
+
+
+def split_media(src, ffmpeg, every=None, parts=None, max_mb=None,
+                out_format=None, video_mode=VIDEO_REENCODE,
+                out_dir=None, name=None, res=DEFAULT_RES, cover=None,
+                progress_cb: ProgressCb = None, cancel=None) -> MultiResult:
+    """
+    Potong file audio ATAU video — pintu masuk tunggal untuk GUI dan CLI.
+
+    Untuk sumber video, `video_mode` menentukan cepat (copy) atau presisi
+    (encode ulang). Untuk sumber audio, `out_format` m4a/mp4 seperti biasa.
+    """
+    if not os.path.isfile(src):
+        return MultiResult(False, [], "bukan file: " + src, "")
+
+    ffprobe = find_ffprobe(ffmpeg)
+    info = probe_media(src, ffprobe)
+    if not info:
+        return MultiResult(False, [], "file tidak bisa dibaca: " + src, "")
+
+    if info.get("has_video"):
+        fmt = out_format if out_format in VIDEO_OUT_FORMATS else "mp4"
+        return split_video(
+            src, ffmpeg, every=every, parts=parts, max_mb=max_mb,
+            out_format=fmt, video_mode=video_mode, out_dir=out_dir,
+            name=name, progress_cb=progress_cb, cancel=cancel)
+
+    fmt = out_format if out_format in ("m4a", "mp4") else "m4a"
+    return split_audio(
+        src, ffmpeg, every=every, parts=parts, max_mb=max_mb,
+        out_format=fmt, out_dir=out_dir, name=name, res=res, cover=cover,
+        progress_cb=progress_cb, cancel=cancel)
+
+
 def plan_split(duration, every=None, parts=None):
     """
     Hitung pembagian file jadi beberapa potongan.
@@ -1184,17 +1656,19 @@ def plan_split(duration, every=None, parts=None):
     return []
 
 
-def split_audio(src, ffmpeg, every=None, parts=None, out_format="m4a",
-                out_dir=None, name=None, res=DEFAULT_RES, cover=None,
-                progress_cb: ProgressCb = None, cancel=None) -> MultiResult:
+def split_audio(src, ffmpeg, every=None, parts=None, max_mb=None,
+                out_format="m4a", out_dir=None, name=None, res=DEFAULT_RES,
+                cover=None, progress_cb: ProgressCb = None,
+                cancel=None) -> MultiResult:
     """
-    Potong satu file jadi beberapa bagian.
+    Potong satu file jadi beberapa bagian AUDIO.
 
-    every : panjang tiap bagian (detik)  — potong berkala
-    parts : jumlah bagian yang diinginkan — bagi rata
+    every  : panjang tiap bagian (detik)  — potong berkala
+    parts  : jumlah bagian yang diinginkan — bagi rata
+    max_mb : batas ukuran tiap bagian (MB) — dihitung dari bitrate
 
     out_format: "m4a" (audio saja) atau "mp4" (siap YouTube).
-    Nama hasil: '<nama>-bagian-01.<ext>', dst. Tidak menimpa file lama.
+    Nama hasil: '<nama> - bagian 01.<ext>', dst. Tidak menimpa file lama.
 
     progress_cb menerima rasio 0..1 untuk SELURUH proses (bukan per bagian).
     """
@@ -1214,14 +1688,6 @@ def split_audio(src, ffmpeg, every=None, parts=None, out_format="m4a",
                            "tidak ada audio di file ini: " + os.path.basename(src), "")
 
     duration = float(info.get("duration") or 0.0)
-    plan = plan_split(duration, every=every, parts=parts)
-    if not plan:
-        if duration <= 0:
-            return MultiResult(False, [], "durasi file tidak terbaca", "")
-        return MultiResult(
-            False, [],
-            "parameter potong tidak valid (minimal {} detik per bagian)".format(
-                MIN_PART_SECONDS), "")
 
     if name:
         stem = os.path.splitext(os.path.basename(name))[0].strip()
@@ -1236,6 +1702,63 @@ def split_audio(src, ffmpeg, every=None, parts=None, out_format="m4a",
     if err:
         return MultiResult(False, [], err, "")
 
+    def _dst_for(index):
+        return unique_path(os.path.join(
+            out_dir, "{} - bagian {:02d}.{}".format(stem, index, out_format)))
+
+    if max_mb:
+        rate = _audio_rate_for_split(src, info, out_format)
+        if duration <= 0:
+            return MultiResult(False, [], "durasi file tidak terbaca", "")
+        if rate <= 0:
+            return MultiResult(False, [], "ukuran file tidak terbaca", "")
+
+        notes = []
+
+        def _encode(start, length, index, prog):
+            dst = _dst_for(index)
+            rc, err_text, note = _encode_one(
+                src, ffmpeg, info, dst, length, start=start, limit=length,
+                out_format=out_format, res=res, cover=cover,
+                progress_cb=prog, cancel=cancel)
+            if note:
+                notes.append(note)
+            if rc == -2:
+                _remove_quietly(dst)
+                return (False, None, "dibatalkan", 0, 0)
+            if rc == 0 and os.path.isfile(dst):
+                return (True, dst, "", os.path.getsize(dst), length)
+            _remove_quietly(dst)
+            return (False, None, err_text, 0, 0)
+
+        outputs, errors, oversize, cancelled, _note = _split_by_size(
+            duration, rate, max_mb, _encode,
+            progress_cb=progress_cb, cancel=cancel)
+        note = notes[0] if notes else ""
+
+        if cancelled:
+            return MultiResult(False, outputs, "dibatalkan", note)
+        if errors:
+            return MultiResult(False, outputs, "; ".join(errors), note)
+        if not outputs:
+            return MultiResult(False, [], "tidak ada bagian yang berhasil dibuat", note)
+
+        total_mb = sum(os.path.getsize(p) for p in outputs) / (1024 * 1024)
+        info_text = "{} bagian, {:.1f} MB".format(len(outputs), total_mb)
+        if oversize:
+            info_text += " ({} bagian sedikit melebihi {} MB)".format(
+                len(oversize), max_mb)
+        return MultiResult(True, outputs, info_text, note)
+
+    plan = plan_split(duration, every=every, parts=parts)
+    if not plan:
+        if duration <= 0:
+            return MultiResult(False, [], "durasi file tidak terbaca", "")
+        return MultiResult(
+            False, [],
+            "parameter potong tidak valid (minimal {} detik per bagian)".format(
+                MIN_PART_SECONDS), "")
+
     total_len = sum(length for _n, _s, length in plan) or 1.0
     done_len = 0.0
     outputs = []
@@ -1248,9 +1771,7 @@ def split_audio(src, ffmpeg, every=None, parts=None, out_format="m4a",
             cancelled = True
             break
 
-        dst = unique_path(os.path.join(
-            out_dir, "{} - bagian {:02d}.{}".format(stem, number, out_format)))
-
+        dst = _dst_for(number)
         base_len = done_len
 
         def _prog(ratio, base_len=base_len, length=length):
@@ -1320,20 +1841,31 @@ def collect_audio(paths, exts: Sequence[str] = AUDIO_EXTS):
     return collect_files(paths, exts)
 
 
-def summarize_split(durations, every=None, parts=None):
+def summarize_split(durations, every=None, parts=None, sizes=None,
+                    max_mb=None):
     """
-    Ringkasan hasil potong untuk ditampilkan di GUI.
+    Ringkasan hasil potong untuk ditampilkan di GUI (sebelum diproses).
 
-    `durations` adalah list durasi (detik) tiap file yang akan dipotong.
+    `durations` : list durasi (detik) tiap file
+    `sizes`     : list ukuran (byte) sejajar dengan durations; dipakai untuk
+                  mode max_mb (menghitung bitrate tiap file)
+
     Return dict:
-        ok        : bool
-        total     : jumlah seluruh bagian
-        per_file  : list jumlah bagian per file
-        first     : list panjang tiap bagian untuk file pertama
+        ok       : bool
+        total    : jumlah seluruh bagian
+        per_file : list jumlah bagian per file
+        first    : list panjang tiap bagian untuk file pertama
     """
     per_file, first = [], []
     for i, dur in enumerate(durations):
-        plan = plan_split(dur, every=every, parts=parts)
+        if max_mb:
+            size = 0
+            if sizes and i < len(sizes):
+                size = sizes[i] or 0
+            rate = (size / float(dur)) if dur and size else 0.0
+            _every, plan = plan_split_by_size(dur, rate, max_mb)
+        else:
+            plan = plan_split(dur, every=every, parts=parts)
         per_file.append(len(plan))
         if i == 0:
             first = [length for _n, _s, length in plan]

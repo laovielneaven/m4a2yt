@@ -88,9 +88,20 @@ def main():
         app.split_mode.set(g.SPLIT_PARTS)
         app._on_split_mode(g.SPLIT_PARTS)
         check(app.split_value.get() == "3", "mode bagian -> nilai default 3")
+        app.split_mode.set(g.SPLIT_SIZE)
+        app._on_split_mode(g.SPLIT_SIZE)
+        check(app.split_value.get() == "70", "mode MB -> nilai default 70")
+        kwargs, err = app._split_params()
+        check(err is None and kwargs == {"max_mb": 70.0},
+              "mode MB harus menghasilkan {'max_mb': 70.0}")
+        app.split_value.set("abc")
+        kwargs, err = app._split_params()
+        check(err is not None, "MB tidak valid harus ditolak")
+        # Kembali ke mode durasi: nilai non-angka diganti default durasi.
         app.split_mode.set(g.SPLIT_EVERY)
         app._on_split_mode(g.SPLIT_EVERY)
-        check(app.split_value.get() == "5m", "mode durasi -> nilai default 5m")
+        check(app.split_value.get() == "5m",
+              "nilai tidak valid harus diganti default durasi (5m)")
 
         # --- balik ke Konversi
         app._on_mode(g.MODE_CONVERT)

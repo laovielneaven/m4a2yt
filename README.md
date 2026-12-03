@@ -7,7 +7,7 @@ Alat audio & video untuk YouTube. Empat mode dalam satu aplikasi:
 | **Konversi** | Rekaman audio → video MP4 siap upload YouTube |
 | **Gabung Audio** | Beberapa rekaman disambung jadi SATU file |
 | **Ekstrak Audio** | Ambil audio dari file video → `.m4a` atau `.mp4` |
-| **Potong Audio** | Bagi satu file jadi beberapa bagian → `.m4a` atau `.mp4` |
+| **Potong** | Bagi file **audio atau video** jadi beberapa bagian |
 
 YouTube menolak file audio-only, jadi mode Konversi membungkus audio jadi video
 MP4 (layar hitam polos atau gambar pilihan) **tanpa menurunkan kualitas audio**
@@ -21,7 +21,7 @@ MP4 (layar hitam polos atau gambar pilihan) **tanpa menurunkan kualitas audio**
 
 | Potong Audio | Sedang memproses |
 |---|---|
-| ![Potong](docs/screenshot-potong.png) | ![Proses](docs/screenshot-proses.png) |
+| ![Potong video](docs/screenshot-potong-video.png) | ![Proses](docs/screenshot-proses.png) |
 
 ## Isi folder
 
@@ -143,20 +143,37 @@ Pilih mode di tombol paling atas. Tombol aksi di bawah ikut berubah sesuai mode.
      resolusi/latar ikut muncul.
 4. Klik **Ekstrak Sekarang**.
 
-### Potong Audio
+### Potong (audio & video)
 
-1. Pindah ke tab **Potong Audio**.
-2. Tambah file yang mau dipotong (audio atau video).
+1. Pindah ke tab **Potong**.
+2. Tambah file yang mau dipotong — **audio atau video**, keduanya bisa.
 3. Pilih **Cara potong**:
-   - **Tiap durasi** → potong berkala. Contoh: `5m` (tiap 5 menit),
-     `90s`, `1:30`, `1h30m`.
-   - **Jumlah bagian** → bagi rata. Contoh: `3` → tiga bagian sama panjang.
-4. Pilih **Format hasil** (M4A atau MP4).
-5. Lihat keterangan di bawahnya: jumlah bagian dan panjang tiap bagian.
-6. Klik **Potong Sekarang**.
+   - **Tiap durasi** → potong berkala. Contoh: `5m`, `90s`, `1:30`, `1h30m`.
+   - **Jumlah bagian** → bagi rata. Contoh: `3`.
+   - **Maksimal MB** → tiap bagian dibatasi ukurannya. Contoh: `70`.
+     File 249 MB dengan batas 70 MB menghasilkan
+     **67 + 67 + 67 + 47 MB** (bagian terakhir berisi sisanya).
+4. Kalau file-nya **video**, muncul pilihan **Cara memotong video**:
+
+   | Mode | Kecepatan | Kualitas | Ketepatan |
+   |---|---|---|---|
+   | **Cepat (copy)** | sangat cepat | 100% sama | potongan menempel ke keyframe, bisa meleset beberapa detik |
+   | **Presisi** (default) | lebih lambat | turun sedikit | tepat sesuai detik yang diminta |
+
+5. Pilih **Format hasil**: audio → `M4A` / `MP4`; video → `MP4` / `MKV`.
+6. Lihat keterangan di bawahnya: jumlah bagian dan panjang tiap bagian.
+7. Klik **Potong Sekarang**.
+
+> **Soal batas ukuran:** ffmpeg memotong berdasarkan waktu, bukan ukuran file.
+> Jadi target MB diterjemahkan dulu ke durasi memakai bitrate, lalu **setiap
+> bagian diperiksa ulang** — kalau ternyata kelebihan, bagian itu diulang
+> dengan durasi lebih pendek. Hasilnya: tiap bagian **tidak melebihi** target
+> (bisa sedikit lebih kecil). Pada mode **Cepat (copy)** batas keyframe bisa
+> membuat ukuran meleset; aplikasi akan memberi peringatan.
 
 Hasil potong dinamai `<nama> - bagian 01.m4a`, `02`, `03`, … dan **tidak
-menimpa** file yang sudah ada.
+menimpa** file yang sudah ada. Total durasi seluruh bagian = durasi sumber
+(tidak ada bagian yang tumpang-tindih).
 
 Selama proses berjalan: progress bar bergerak + persentase, nama file yang
 sedang diproses tampil di bawah bar, dan tombol **Batal** aktif.
@@ -180,10 +197,16 @@ python m4a2yt.py --stitch --mp4 --name "rapat-lengkap" a.m4a b.m4a
 python m4a2yt.py --extract video.mp4                 # hasil .m4a
 python m4a2yt.py --extract --to mp4 video.mp4        # hasil .mp4
 
-# Potong
-python m4a2yt.py --split rekaman.m4a --parts 3       # 3 bagian
-python m4a2yt.py --split rekaman.m4a --every 10m     # tiap 10 menit
+# Potong (audio maupun video)
+python m4a2yt.py --split rekaman.m4a --parts 3          # 3 bagian
+python m4a2yt.py --split rekaman.m4a --every 10m        # tiap 10 menit
 python m4a2yt.py --split rekaman.m4a --every 10m --to mp4
+python m4a2yt.py --split rekaman.m4a --max-mb 70        # maksimal 70 MB/bagian
+
+# Potong video
+python m4a2yt.py --split film.mp4 --max-mb 70 --to mp4
+python m4a2yt.py --split film.mp4 --max-mb 70 --video-mode copy   # cepat
+python m4a2yt.py --split film.mp4 --parts 4 --to mkv
 ```
 
 | Opsi | Arti |
@@ -191,9 +214,11 @@ python m4a2yt.py --split rekaman.m4a --every 10m --to mp4
 | `--stitch` | gabung semua file jadi satu (urutan = urutan argumen) |
 | `--extract` | ambil audio dari file video/audio |
 | `--split` | potong tiap file jadi beberapa bagian |
-| `--to {m4a,mp4}` | format hasil untuk `--extract` / `--split` (default `m4a`) |
+| `--to {m4a,mp4,mkv}` | format hasil untuk `--extract` / `--split` (default `m4a`) |
 | `--every WAKTU` | potong tiap WAKTU (`10m`, `90s`, `1:30`, `1h30m`) |
 | `--parts N` | potong jadi N bagian sama panjang |
+| `--max-mb MB` | batas ukuran tiap bagian (bagian terakhir = sisanya) |
+| `--video-mode {copy,reencode}` | potong video: cepat atau presisi (default `reencode`) |
 | `--name NAMA` | nama dasar hasil gabungan/ekstrak/potong |
 | `--mp4` | (khusus `--stitch`) hasil gabungan langsung MP4 |
 | `--res 640x360` | resolusi video (default 426x240) |

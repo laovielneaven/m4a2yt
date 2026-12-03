@@ -24,7 +24,8 @@ def main():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
 
-    for modname in ("test_core", "test_features", "test_settings", "test_gui"):
+    for modname in ("test_core", "test_features", "test_split_size",
+                    "test_settings", "test_gui"):
         try:
             mod = __import__(modname)
         except Exception as e:                    # noqa: BLE001
