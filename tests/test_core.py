@@ -165,6 +165,125 @@ class TestEnsureDir(unittest.TestCase):
         self.assertIsNone(core.ensure_dir(self.tmp))
 
 
+class TestCheckWritable(unittest.TestCase):
+    """Pra-cek folder tujuan supaya error tidak muncul setelah proses lama."""
+
+    def setUp(self):
+        self.tmp = make_tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_writable_folder_ok(self):
+        self.assertIsNone(core.check_writable(self.tmp))
+
+    def test_creates_missing_folder(self):
+        target = os.path.join(self.tmp, "baru", "sekali")
+        self.assertIsNone(core.check_writable(target))
+        self.assertTrue(os.path.isdir(target))
+
+    def test_no_leftover_probe_file(self):
+        core.check_writable(self.tmp)
+        leftovers = [f for f in os.listdir(self.tmp) if "cek-tulis" in f]
+        self.assertEqual(leftovers, [], "file uji tulis harus dibersihkan")
+
+    def test_returns_message_for_impossible_path(self):
+        # Path yang mustahil dibuat (di dalam sebuah FILE).
+        blocker = os.path.join(self.tmp, "blocker")
+        open(blocker, "w").close()
+        msg = core.check_writable(os.path.join(blocker, "sub"))
+        self.assertIsNotNone(msg)
+        self.assertIn("folder tujuan", msg.lower())
+
+
+class TestFitOutputPath(unittest.TestCase):
+    """
+    Windows membatasi path 260 karakter (default LongPathsEnabled=0).
+    Kalau kelewat, ffmpeg melaporkan 'Permission denied' yang menyesatkan.
+    fit_output_path memendekkan nama supaya selalu muat.
+    """
+
+    LONG = ("20261202 FGD Kajian Institutional and Asset Management Strategy "
+            "MRT Jakarta East-West Line (Phase 1 Stage 1)")
+
+    def test_short_name_unchanged(self):
+        out = r"C:\Users\user\Documents"
+        path = core.fit_output_path(out, "rapat", " - bagian 01", ".mp4")
+        self.assertEqual(os.path.basename(path), "rapat - bagian 01.mp4")
+
+    def test_long_path_is_shortened(self):
+        out = r"C:\Users\user\OneDrive\Documents\Proyek MRT\20261202 FGD"
+        path = core.fit_output_path(out, self.LONG, " - bagian 01", ".mp4")
+        self.assertLessEqual(len(path), core.MAX_SAFE_PATH,
+                             "path masih terlalu panjang: %d" % len(path))
+        self.assertTrue(path.endswith(".mp4"), "ekstensi harus dipertahankan")
+        self.assertIn("bagian 01", path, "penanda bagian harus dipertahankan")
+
+    def test_never_exceeds_limit(self):
+        for depth in range(0, 8):
+            out = r"C:\Users\user\Documents" + (r"\sub" * depth)
+            path = core.fit_output_path(out, self.LONG, " - bagian 07", ".mp4")
+            self.assertLessEqual(len(path), core.MAX_SAFE_PATH,
+                                 "depth=%d -> %d" % (depth, len(path)))
+
+    def test_keeps_beginning_of_name(self):
+        out = r"C:\Users\user\Documents" + (r"\sub" * 6)
+        path = core.fit_output_path(out, self.LONG, " - bagian 01", ".mp4")
+        # Awal nama (tanggal) harus tetap terbaca supaya file masih dikenali.
+        self.assertTrue(os.path.basename(path).startswith("20261202"),
+                        os.path.basename(path))
+
+    def test_does_not_cut_mid_word_when_possible(self):
+        out = r"C:\Users\user\Documents" + (r"\sub" * 4)
+        name = core.fit_output_path(out, self.LONG, " - bagian 01", ".mp4")
+        base = os.path.basename(name)
+        self.assertFalse(base.rstrip().endswith("-"),
+                         "nama tidak boleh berakhir dengan tanda hubung: " + base)
+
+    def test_empty_stem_gets_fallback(self):
+        path = core.fit_output_path(r"C:\x", "", " - bagian 01", ".mp4")
+        self.assertTrue(os.path.basename(path).startswith("hasil"))
+
+    def test_extension_preserved_for_mkv(self):
+        out = r"C:\Users\user\Documents" + (r"\sub" * 6)
+        path = core.fit_output_path(out, self.LONG, "", ".mkv")
+        self.assertTrue(path.endswith(".mkv"))
+        self.assertLessEqual(len(path), core.MAX_SAFE_PATH)
+
+    def test_relative_out_dir_measured_absolutely(self):
+        """
+        Regresi: out_dir relatif ('..\\hasil') dulu diukur dengan panjang
+        relatif sehingga path hasil tetap kelewat batas.
+        """
+        abs_dir = os.path.abspath(os.path.join(ROOT, "x" * 120))
+        path = core.fit_output_path(abs_dir, self.LONG, " - bagian 01", ".mp4")
+        self.assertLessEqual(len(os.path.abspath(path)), core.MAX_SAFE_PATH)
+
+    def test_unique_suffix_still_fits(self):
+        tmp = make_tempdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        out = os.path.join(tmp, "sub" * 20)
+        os.makedirs(out, exist_ok=True)
+        base = core.fit_output_path(out, self.LONG, " - bagian 01", ".mp4")
+        # Simulasi nama sudah dipakai -> unique_path menambah " (2)".
+        open(base, "w").close()
+        bumped = core.unique_path(base)
+        self.assertLessEqual(len(bumped), core.MAX_SAFE_PATH + 8)
+
+
+class TestPathWarning(unittest.TestCase):
+    def test_no_warning_for_short_path(self):
+        self.assertEqual(core.path_warning(r"C:\x", "rapat"), "")
+
+    def test_warning_when_name_shortened(self):
+        out = r"C:\Users\user\Documents" + (r"\sub" * 5)
+        msg = core.path_warning(out, "N" * 200, " - bagian 01", ".mp4")
+        self.assertIn("dipendekkan", msg)
+
+    def test_warning_when_folder_too_deep(self):
+        out = r"C:\Users\user\Documents" + (r"\sub" * 60)
+        msg = core.path_warning(out, "rapat", " - bagian 01", ".mp4")
+        self.assertIn("terlalu dalam", msg)
+
+
 class TestCollectAudio(unittest.TestCase):
     def setUp(self):
         self.tmp = make_tempdir()

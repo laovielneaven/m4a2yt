@@ -260,6 +260,7 @@ ada tampilan/customtkinter.
 | Startup terasa lambat | Kalau memakai versi satu file, itu normal (mengekstrak ~88 MB tiap buka). Pakai `m4a2yt-portable.zip` yang startup-nya jauh lebih cepat. |
 | Progress bar langsung 0% → 100% | Hanya mungkin untuk rekaman sangat pendek (<1 detik) yang selesai dalam satu langkah. |
 | Aplikasi menutup sendiri | Detail error tersimpan di `%LOCALAPPDATA%\m4a2yt\logs\` (atau di `logs\` sebelah aplikasi saat portable). |
+| **"Akses file ditolak" / `Permission denied` padahal file tidak dibuka** | Paling sering karena **path terlalu panjang untuk Windows** (batas 260 karakter), bukan file terkunci. Windows melaporkannya sebagai "access denied" yang menyesatkan. Versi 1.4.1 sudah otomatis memendekkan nama hasil; kalau folder tujuannya sendiri sudah terlalu dalam, pindahkan file ke folder yang lebih pendek (mis. `D:\hasil`). |
 | Preferensi tidak tersimpan | Folder aplikasi hanya-baca (mis. flashdisk terkunci). Pindahkan ke folder yang bisa ditulis. |
 | YouTube menolak hasil | Pastikan upload file `.mp4` (bukan `.m4a`). |
 

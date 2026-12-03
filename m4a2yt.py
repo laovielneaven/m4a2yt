@@ -247,8 +247,8 @@ def main(argv=None):
             else:
                 gagal += 1
                 print("     GAGAL: {}".format(res.info))
-        print("Selesai: {} bagian dari {} file{}.{}".format(
-            total_bagian, len(files) - gagal,
+        print("Selesai: {} bagian dibuat dari {} file diproses{}.{}".format(
+            total_bagian, len(files),
             "" if not gagal else "  ({} file gagal)".format(gagal),
             "" if args.out else "  Hasil ada di folder masing-masing input."))
         return 0 if not gagal else 1

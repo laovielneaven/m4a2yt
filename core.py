@@ -42,7 +42,7 @@ import tempfile
 import threading
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 DEFAULT_RES = "426x240"          # 240p, kecil
 DEFAULT_FPS = 10                 # video statis, fps kecil = file kecil
@@ -78,6 +78,15 @@ MEDIA_EXTS = AUDIO_EXTS + VIDEO_EXTS
 OUT_FORMATS = {"M4A (audio saja)": "m4a", "MP4 (siap YouTube)": "mp4"}
 
 MIN_PART_SECONDS = 0.5           # potongan lebih pendek dari ini tidak berguna
+
+# Windows membatasi panjang path ke 260 karakter (MAX_PATH) kecuali
+# LongPathsEnabled diaktifkan (default-nya MATI). Kalau kelewat batas,
+# Windows tidak bilang "path too long" — dia mengembalikan "access denied",
+# yang diteruskan ffmpeg sebagai "Permission denied". Itu sebabnya file
+# bernama panjang gagal dengan pesan yang menyesatkan.
+# Kita jaga semua path hasil di bawah batas ini supaya aman di Windows
+# bawaan, tanpa perlu user mengubah registry.
+MAX_SAFE_PATH = 240
 
 # --- potong per ukuran (maksimal MB) -----------------------------------
 # ffmpeg memotong berdasarkan WAKTU, bukan ukuran. Jadi ukuran target
@@ -420,6 +429,108 @@ def _avoid_source(dst, src):
     return dst
 
 
+def _shorten_stem(stem, room):
+    """
+    Pendekkan nama dasar supaya muat, tanpa memotong di tengah kata
+    kalau bisa. Return string yang panjangnya <= room.
+    """
+    stem = (stem or "").strip()
+    if room < 8:
+        return stem[:max(1, room)]
+    if len(stem) <= room:
+        return stem
+
+    cut = stem[:room]
+    # Usahakan berhenti di spasi terakhir supaya tidak terpotong di
+    # tengah kata (mis. "...Management Stra" -> "...Management").
+    space = cut.rfind(" ")
+    if space >= room * 0.6:
+        cut = cut[:space]
+    cut = cut.rstrip(" .-_()")
+    return cut or stem[:room]
+
+
+def fit_output_path(out_dir, stem, tail="", ext=".mp4",
+                    limit=MAX_SAFE_PATH):
+    """
+    Bangun path hasil dan PENDEKKAN nama dasar kalau total path terlalu
+    panjang untuk Windows.
+
+    Contoh: nama file 108 karakter di folder bernama sama menghasilkan path
+    257 karakter; ditambah ' - bagian 01' jadi lewat 260 dan ffmpeg gagal
+    dengan 'Permission denied'. Di sini nama dipotong supaya muat.
+
+    Penting: panjang diukur dari path ABSOLUT. Kalau out_dir relatif
+    (mis. '..\\hasil'), memakai panjang relatif akan salah hitung dan
+    file tetap kelewat batas.
+
+    `tail` adalah bagian setelah nama dasar (mis. ' - bagian 01').
+    """
+    ext = ext or ""
+    tail = tail or ""
+
+    # Ukur dari path absolut, tapi kembalikan path dalam bentuk aslinya.
+    abs_prefix = len(os.path.abspath(os.path.join(out_dir, "")))
+    # Sisakan ruang untuk akhiran " (2)" dari unique_path.
+    reserve = 6
+    room = limit - abs_prefix - len(tail) - len(ext) - reserve
+    if room < 1:
+        room = 1
+
+    name = _shorten_stem(stem, room)
+    if not name:
+        name = "hasil"
+    return os.path.join(out_dir, "{}{}{}".format(name, tail, ext))
+
+
+def path_warning(out_dir, stem, tail="", ext=".mp4"):
+    """
+    Peringatan kalau nama hasil harus dipendekkan karena path kepanjangan.
+
+    Return '' kalau tidak perlu dipendekkan.
+    """
+    abs_prefix = len(os.path.abspath(os.path.join(out_dir, "")))
+    room = MAX_SAFE_PATH - abs_prefix - len(tail or "") - len(ext or "") - 6
+    if room >= 8 and len(stem or "") > room:
+        return ("nama file dipendekkan karena path terlalu panjang untuk "
+                "Windows (batas 260 karakter)")
+    if room < 8:
+        return ("folder tujuan terlalu dalam untuk Windows (batas 260 "
+                "karakter) — pindahkan file ke folder yang lebih dekat ke "
+                "drive, mis. D:\\hasil")
+    return ""
+
+
+def check_writable(folder):
+    """
+    Pastikan folder tujuan benar-benar bisa ditulis.
+
+    Return None kalau aman, atau pesan yang menjelaskan penyebabnya.
+    Dipanggil SEBELUM proses dimulai supaya user tidak menunggu lama lalu
+    dapat error yang membingungkan.
+    """
+    err = ensure_dir(folder)
+    if err:
+        return err
+    probe = os.path.join(folder, ".m4a2yt-cek-tulis.tmp")
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        return None
+    except OSError as e:
+        reason = getattr(e, "strerror", None) or str(e)
+        return ("Folder tujuan tidak bisa ditulis ({}). Kemungkinan: hanya-baca, "
+                "dilindungi antivirus, atau sedang disinkronkan "
+                "(OneDrive/Drive).".format(reason))
+    finally:
+        try:
+            if os.path.exists(probe):
+                os.remove(probe)
+        except OSError:
+            pass
+
+
 # ------------------------------------------------------------------ probe
 
 def _run_probe(cmd, timeout=60):
@@ -639,8 +750,17 @@ _FRIENDLY_ERRORS = (
      "File atau folder tidak ditemukan. Pastikan filenya masih ada dan "
      "folder tujuan bisa ditulis."),
     ("permission denied",
-     "Akses file ditolak. Kemungkinan file sedang dibuka aplikasi lain "
-     "(atau folder tujuan hanya-baca)."),
+     "Akses file ditolak. Penyebab paling sering: (1) path/nama file "
+     "terlalu panjang untuk Windows (batas 260 karakter) — coba pendekkan "
+     "nama file atau pindahkan ke folder yang lebih dekat ke drive; "
+     "(2) file sedang dipakai aplikasi lain / antivirus / sinkronisasi "
+     "OneDrive; (3) folder tujuan hanya-baca."),
+    ("filename too long",
+     "Nama atau path file terlalu panjang untuk Windows. Pendekkan nama "
+     "file atau pindahkan ke folder yang lebih pendek."),
+    ("path too long",
+     "Path file terlalu panjang untuk Windows. Pendekkan nama file atau "
+     "pindahkan ke folder yang lebih pendek."),
     ("invalid data found when processing input",
      "File ini tidak bisa dibaca — kemungkinan rusak atau bukan file "
      "audio/video yang didukung."),
@@ -794,11 +914,11 @@ def convert_one(src, ffmpeg, res=DEFAULT_RES, out_dir=None, cover=None,
     if not out_dir:
         out_dir = os.path.dirname(os.path.abspath(src))
 
-    err = ensure_dir(out_dir)
+    err = check_writable(out_dir)
     if err:
         return Result(False, None, err, "")
 
-    dst = os.path.join(out_dir, stem + ".mp4")
+    dst = fit_output_path(out_dir, stem, "", ".mp4")
     dst = _avoid_source(dst, src)
     if not overwrite:
         dst = unique_path(dst)
@@ -921,7 +1041,7 @@ def stitch_audio(srcs, ffmpeg, out_dir=None, name=None, make_video=False,
 
     if not out_dir:
         out_dir = os.path.dirname(os.path.abspath(srcs[0]))
-    err = ensure_dir(out_dir)
+    err = check_writable(out_dir)
     if err:
         return Result(False, None, err, "")
 
@@ -934,7 +1054,7 @@ def stitch_audio(srcs, ffmpeg, out_dir=None, name=None, make_video=False,
         if ext not in AUDIO_EXTS:
             ext = ".m4a"
 
-    dst = unique_path(os.path.join(out_dir, name + ext))
+    dst = unique_path(fit_output_path(out_dir, name, "", ext))
 
     created_tmp = workdir is None
     if created_tmp:
@@ -1060,11 +1180,11 @@ def extract_audio(src, ffmpeg, out_format="m4a", out_dir=None, name=None,
 
     if not out_dir:
         out_dir = os.path.dirname(os.path.abspath(src))
-    err = ensure_dir(out_dir)
+    err = check_writable(out_dir)
     if err:
         return Result(False, None, err, "")
 
-    dst = os.path.join(out_dir, stem + "." + out_format)
+    dst = fit_output_path(out_dir, stem, "", "." + out_format)
     dst = _avoid_source(dst, src)
     if not overwrite:
         dst = unique_path(dst)
@@ -1457,7 +1577,7 @@ def split_video(src, ffmpeg, every=None, parts=None, max_mb=None,
 
     if not out_dir:
         out_dir = os.path.dirname(os.path.abspath(src))
-    err = ensure_dir(out_dir)
+    err = check_writable(out_dir)
     if err:
         return MultiResult(False, [], err, "")
 
@@ -1466,8 +1586,11 @@ def split_video(src, ffmpeg, every=None, parts=None, max_mb=None,
             else "encode ulang (presisi)")
 
     def _dst_for(index):
-        return unique_path(os.path.join(
-            out_dir, "{} - bagian {:02d}.{}".format(stem, index, out_format)))
+        # fit_output_path memendekkan nama kalau path jadi terlalu panjang
+        # untuk Windows (penyebab "Permission denied" yang menyesatkan).
+        return unique_path(fit_output_path(
+            out_dir, stem, " - bagian {:02d}".format(index),
+            "." + out_format))
 
     if max_mb:
         rate = _video_rate_for_split(src, ffmpeg, info, video_mode, out_format)
@@ -1510,6 +1633,9 @@ def split_video(src, ffmpeg, every=None, parts=None, max_mb=None,
         if oversize:
             info_text += (" ({} bagian sedikit melebihi {} MB karena batas "
                           "keyframe)").format(len(oversize), max_mb)
+        warn = path_warning(out_dir, stem, " - bagian 01", "." + out_format)
+        if warn:
+            info_text += " (" + warn + ")"
         return MultiResult(True, outputs, info_text, note)
 
     plan = plan_split(duration, every=every, parts=parts)
@@ -1565,8 +1691,11 @@ def split_video(src, ffmpeg, every=None, parts=None, max_mb=None,
         return MultiResult(False, [], "tidak ada bagian yang berhasil dibuat", note)
 
     total_mb = sum(os.path.getsize(p) for p in outputs) / (1024 * 1024)
-    return MultiResult(True, outputs,
-                       "{} bagian, {:.1f} MB".format(len(outputs), total_mb), note)
+    info_text = "{} bagian, {:.1f} MB".format(len(outputs), total_mb)
+    warn = path_warning(out_dir, stem, " - bagian 01", "." + out_format)
+    if warn:
+        info_text += " (" + warn + ")"
+    return MultiResult(True, outputs, info_text, note)
 
 
 def split_media(src, ffmpeg, every=None, parts=None, max_mb=None,
@@ -1698,13 +1827,16 @@ def split_audio(src, ffmpeg, every=None, parts=None, max_mb=None,
 
     if not out_dir:
         out_dir = os.path.dirname(os.path.abspath(src))
-    err = ensure_dir(out_dir)
+    err = check_writable(out_dir)
     if err:
         return MultiResult(False, [], err, "")
 
     def _dst_for(index):
-        return unique_path(os.path.join(
-            out_dir, "{} - bagian {:02d}.{}".format(stem, index, out_format)))
+        # fit_output_path memendekkan nama kalau path jadi terlalu panjang
+        # untuk Windows (penyebab "Permission denied" yang menyesatkan).
+        return unique_path(fit_output_path(
+            out_dir, stem, " - bagian {:02d}".format(index),
+            "." + out_format))
 
     if max_mb:
         rate = _audio_rate_for_split(src, info, out_format)
@@ -1748,6 +1880,9 @@ def split_audio(src, ffmpeg, every=None, parts=None, max_mb=None,
         if oversize:
             info_text += " ({} bagian sedikit melebihi {} MB)".format(
                 len(oversize), max_mb)
+        warn = path_warning(out_dir, stem, " - bagian 01", "." + out_format)
+        if warn:
+            info_text += " (" + warn + ")"
         return MultiResult(True, outputs, info_text, note)
 
     plan = plan_split(duration, every=every, parts=parts)
@@ -1806,8 +1941,11 @@ def split_audio(src, ffmpeg, every=None, parts=None, max_mb=None,
         return MultiResult(False, [], "tidak ada bagian yang berhasil dibuat", note)
 
     total_mb = sum(os.path.getsize(p) for p in outputs) / (1024 * 1024)
-    return MultiResult(True, outputs,
-                       "{} bagian, {:.1f} MB".format(len(outputs), total_mb), note)
+    info_text = "{} bagian, {:.1f} MB".format(len(outputs), total_mb)
+    warn = path_warning(out_dir, stem, " - bagian 01", "." + out_format)
+    if warn:
+        info_text += " (" + warn + ")"
+    return MultiResult(True, outputs, info_text, note)
 
 
 # ------------------------------------------------------------------ batch
